@@ -79,9 +79,21 @@ class SupervisorConfig:
     token: str = ""             # shared secret for the phone API; env CAT_NPU_TOKEN wins
 
 
+LAUNCH_MARKER = "cat-npu-launched"
+
+
 def load_config(path: str) -> SupervisorConfig:
+    """Config errors name the field and the expected format but never echo a
+    configured value: a misplaced token must not end up in a traceback."""
     with open(path, encoding="utf-8") as f:
-        d = yaml.safe_load(f) or {}
+        try:
+            d = yaml.safe_load(f) or {}
+        except yaml.YAMLError as exc:
+            mark = getattr(exc, "problem_mark", None)
+            where = f" at line {mark.line + 1}" if mark is not None else ""
+            raise ValueError(f"{path}: invalid YAML{where}") from None
+    if not isinstance(d, dict):
+        raise ValueError(f"{path}: expected a mapping at the top level")
     phones = [PhoneConfig(**p) for p in d.pop("phones", [])]
     watch = WatchConfig(**(d.pop("watch", None) or {}))
     cfg = SupervisorConfig(phones=phones, watch=watch, **d)
@@ -98,7 +110,8 @@ def validate(cfg: SupervisorConfig) -> None:
     parts = d.split("/")
     if ".." in parts or "." in parts or "//" in cfg.remote_dir or not (
             d == AUTHORIZED_DIR or d.startswith(AUTHORIZED_DIR + "/")):
-        raise ValueError(f"remote_dir must be {AUTHORIZED_DIR} (or below it), got {cfg.remote_dir!r}")
+        raise ValueError(f"remote_dir must be {AUTHORIZED_DIR} or a directory below it "
+                         "(no '.', '..' or '//')")
     cfg.remote_dir = d
     if not SAFE_NAME.match(cfg.model_file):
         raise ValueError("model_file must be a plain file name")
@@ -106,18 +119,23 @@ def validate(cfg: SupervisorConfig) -> None:
 
 
 def validate_server_args(args: list[str]) -> None:
+    """Errors give positions, never the items: any item may be a secret."""
+    allowed = ", ".join(sorted(SERVER_ARGS_ALLOWED))
+    if not isinstance(args, list) or not all(isinstance(a, str) for a in args):
+        raise ValueError("server_args must be a list of strings")
+    if "--token" in args[::2]:
+        raise ValueError("server_args may not contain --token: set `token:` or CAT_NPU_TOKEN, "
+                         "so health checks use it too and it stays out of argv")
     if len(args) % 2:
-        raise ValueError(f"server_args must be option/value pairs, got {args!r}")
-    for opt, value in zip(args[::2], args[1::2]):
-        if opt == "--token":
-            raise ValueError("set the token with `token:` / CAT_NPU_TOKEN, not in server_args, "
-                             "so health checks use it too and it stays out of argv")
-        if opt not in SERVER_ARGS_ALLOWED:
-            raise ValueError(f"server_args may not set {opt!r} (allowed: "
-                             f"{', '.join(sorted(SERVER_ARGS_ALLOWED))}); paths, port, "
-                             f"pidfile and log are managed by the supervisor")
-        if str(value).startswith("-"):
-            raise ValueError(f"missing value for {opt!r} in server_args")
+        raise ValueError(f"server_args must be option/value pairs (got {len(args)} items); "
+                         f"allowed options: {allowed}")
+    for i in range(0, len(args), 2):
+        if args[i] not in SERVER_ARGS_ALLOWED:
+            raise ValueError(f"server_args item {i + 1} is not an allowed option (allowed: "
+                             f"{allowed}); paths, port, pidfile, log and token are managed "
+                             f"by the supervisor")
+        if args[i + 1].startswith("-"):
+            raise ValueError(f"server_args item {i + 2} should be the value for item {i + 1}")
 
 
 class AdbError(RuntimeError):
@@ -132,6 +150,7 @@ class Phone:
         self.dir = cfg.remote_dir.rstrip("/")
         self.http = urllib3.PoolManager(retries=False)
         self.headers = {"X-Cat-Npu-Token": cfg.token} if cfg.token else {}
+        self._shell_v2: bool | None = None
 
     # ------------------------------------------------------------- adb plumbing
     def _adb(self, *adb_args: str, stdin: bytes | None = None, timeout: float | None = None) -> str:
@@ -155,9 +174,25 @@ class Phone:
         return text.replace(self.cfg.token, "***") if self.cfg.token else text
 
     def shell_stdin(self, script: str, timeout: float | None = None) -> str:
-        """Run a script fed through stdin (`adb exec-in sh`), so its text -
-        e.g. the token - is neither in the kubectl/adb argv nor logged."""
-        return self._adb("exec-in", "sh", stdin=script.encode("utf-8"), timeout=timeout)
+        """Run a script fed through stdin, so its text - e.g. the token - is
+        neither in the kubectl/adb argv nor logged.
+
+        Uses `adb shell -T sh` over the shell protocol (v2): no PTY, so no
+        SIGHUP when the connection ends; stdin is closed on its own while the
+        remote sh runs to the end; and adb (and kubectl exec) return the
+        remote exit code.  `adb exec-in` has none of that - on both phones
+        `exit 7` through it returned 0 and no output (task R3) - so it is
+        not used for anything whose outcome matters.
+        """
+        self._require_shell_v2()
+        return self._adb("shell", "-T", "sh", stdin=script.encode("utf-8"), timeout=timeout)
+
+    def _require_shell_v2(self) -> None:
+        if self._shell_v2 is None:
+            self._shell_v2 = "shell_v2" in self._adb("features").split()
+        if not self._shell_v2:
+            raise AdbError("adbd on the phone lacks shell_v2: cannot run the launch script "
+                           "with a verified exit code; not starting")
 
     def shell(self, script: str, timeout: float | None = None) -> str:
         return self._adb("shell", script, timeout=timeout)
@@ -267,10 +302,22 @@ class Phone:
         # The token goes to the server's environment (not its argv, so not in
         # `ps`), and the launch script travels over stdin (not in the
         # kubectl/adb argv, not in our logs).
+        # `trap '' HUP` first: even before setsid the launching shell (and,
+        # inherited, the server) ignores hang-ups.  Every step that can fail
+        # exits non-zero, which shell_stdin turns into AdbError; the marker
+        # line proves the script ran to the end.
         token_env = f"CAT_NPU_TOKEN={shlex.quote(self.cfg.token)} " if self.cfg.token else ""
-        script = (f"cd {d} && {token_env}LD_LIBRARY_PATH={d} ADSP_LIBRARY_PATH={adsp} "
-                  f"setsid nohup {cmd} > {shlex.quote(self.path('nohup.out'))} 2>&1 < /dev/null &\n")
-        self.shell_stdin(script)
+        script = (
+            "trap '' HUP\n"
+            f"cd {d} || exit 10\n"
+            f"[ -x {shlex.quote(self.path(BINARY))} ] || exit 11\n"
+            f"{token_env}LD_LIBRARY_PATH={d} ADSP_LIBRARY_PATH={adsp} "
+            f"setsid nohup {cmd} > {shlex.quote(self.path('nohup.out'))} 2>&1 < /dev/null &\n"
+            f"echo {LAUNCH_MARKER} $!\n"
+            "exit 0\n")
+        out = self.shell_stdin(script)
+        if LAUNCH_MARKER not in out:
+            raise AdbError("launch script did not confirm the launch (no marker in its output)")
         for _ in range(40):  # model load + warm-up take well under 10 s
             time.sleep(0.5)
             pid = self.process()
@@ -378,7 +425,11 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
-    cfg = load_config(args.config)
+    try:
+        cfg = load_config(args.config)
+    except (ValueError, TypeError) as exc:
+        print(f"config error: {exc}", file=sys.stderr)
+        return 2
     wanted = getattr(args, "phone", None)
     phones = [Phone(cfg, pc) for pc in cfg.phones if not wanted or pc.name in wanted]
     if not phones:

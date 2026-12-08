@@ -76,8 +76,11 @@ our own pid is ever signalled.  After `deploy` over a running instance,
 only takes tuning options (see `examples/supervisor.yaml`); paths, port,
 pidfile, log and token are the supervisor's.  With `token:` (or env
 `CAT_NPU_TOKEN`) the service gets the token in its environment and the
-health checks send it; the launch script goes over stdin (`adb exec-in
-sh`), so the token is in no kubectl/adb argv, log line or error message.
+health checks send it.  The launch script goes over stdin with `adb shell
+-T sh` (shell protocol v2, checked with `adb features` first; no PTY, so
+no SIGHUP; the remote exit code comes back), so the token is in no
+kubectl/adb argv, log line or error message, and a failed launch is an
+error at once.  Config errors name the field, never its value.
 
 ## Tests (CI)
 
