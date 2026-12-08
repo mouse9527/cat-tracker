@@ -71,13 +71,19 @@ python -m catgw.supervisor -c supervisor.yaml start  --phone sakura
 python -m catgw.supervisor -c supervisor.yaml status
 ```
 
-What `start` runs on the phone (all under `/data/local/tmp/cat-npu/`):
+What `start` runs on the phone (all under `/data/local/tmp/cat-npu/`), fed
+over stdin to `adb shell -T sh` so adb returns its exit code:
 
 ```
-cd DIR && LD_LIBRARY_PATH=DIR ADSP_LIBRARY_PATH='DIR;/vendor/lib/rfsa/adsp;/vendor/dsp/cdsp;/odm/lib/rfsa/adsp' \
+trap '' HUP
+cd DIR || exit 10
+[ -x DIR/cat-npu-server ] || exit 11
+[CAT_NPU_TOKEN=...] LD_LIBRARY_PATH=DIR ADSP_LIBRARY_PATH='DIR;/vendor/lib/rfsa/adsp;/vendor/dsp/cdsp;/odm/lib/rfsa/adsp' \
   setsid nohup DIR/cat-npu-server --model DIR/<model> --port 18080 --log DIR/server.log \
   --pidfile DIR/server.pid --backend-lib DIR/libQnnHtp.so --system-lib DIR/libQnnSystem.so ... \
   > DIR/nohup.out 2>&1 < /dev/null &
+echo cat-npu-launched $!
+exit 0
 ```
 
 Start-up order: bind the port first (exit 4 if it is taken - another

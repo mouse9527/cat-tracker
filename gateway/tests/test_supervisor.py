@@ -5,6 +5,7 @@ import os
 import re
 import shlex
 import subprocess
+import traceback
 
 import pytest
 
@@ -37,10 +38,14 @@ class FakeRemote:
         self.exe_deleted = False
         self.calls: list[tuple] = []
         self.started_with: list[str] = []
+        self.features = "shell_v2\ncmd\nstat_v2\n"
+        self.launch_lost = False   # transport drops the script/output (what exec-in did)
 
     def adb(self, *args, stdin=None, timeout=None):
         self.calls.append((args, stdin is not None))
-        if args[0] == "exec-in" and args[1] == "sh":
+        if args[0] == "features":
+            return self.features
+        if args[:3] == ("shell", "-T", "sh"):
             script = stdin.decode()                   # launch script fed via stdin
         elif args[0] == "exec-in":
             path = re.match(r"cat > (\S+)", args[1]).group(1)
@@ -67,9 +72,13 @@ class FakeRemote:
                 return f"outdated {self.pid}\n" if f"{EXE} (deleted)" in script else "stopped\n"
             return f"running {self.pid}\n"
         if "setsid nohup" in script:
+            if self.launch_lost:
+                return ""
             self.started_with.append(script)
             self.pid, self.next_pid, self.exe_deleted = self.next_pid, self.next_pid + 1, False
-            return ""
+            return f"{sv.LAUNCH_MARKER} {self.pid}\n"
+        if script.endswith("echo yes || echo no"):
+            return "yes\n"
         if self.pid and script.startswith(f"pid={self.pid};"):
             if not self.exe_deleted or f"{EXE} (deleted)" in script:
                 self.pid = None
@@ -166,6 +175,11 @@ def test_start_is_detached_and_stop_verifies_exe(phone):
     p, remote = phone
     assert p.start() == 4242
     start = remote.started_with[0]
+    launch = [a for a, has_stdin in remote.calls if has_stdin and a[0] != "exec-in"]
+    assert launch == [("shell", "-T", "sh")]        # shell protocol: exit code comes back
+    assert ("features",) in [a for a, _ in remote.calls]
+    assert start.startswith("trap '' HUP\n")        # ignores hang-up even before setsid
+    assert "|| exit 10" in start and "|| exit 11" in start
     assert f"setsid nohup {EXE}" in start
     assert "< /dev/null &" in start
     assert "ADSP_LIBRARY_PATH=" in start and "LD_LIBRARY_PATH=" in start
@@ -176,6 +190,48 @@ def test_start_is_detached_and_stop_verifies_exe(phone):
     stop = [a[1] for a, _ in remote.calls if a[0] == "shell" and a[1].startswith("pid=4242;")][0]
     assert "readlink /proc/$pid/exe" in stop and "pkill" not in stop and "killall" not in stop
     assert not p.stop()
+
+
+def test_start_refuses_without_shell_v2(phone):
+    """Review R3 #1: without the shell protocol the remote exit code is lost,
+    so the supervisor does not launch at all."""
+    p, remote = phone
+    remote.features = "cmd\nstat_v2\n"
+    with pytest.raises(sv.AdbError, match="shell_v2"):
+        p.start()
+    assert remote.started_with == []
+    assert not any(a[0] == "exec-in" for a, _ in remote.calls)
+
+
+def test_start_fails_fast_when_launch_is_not_confirmed(phone):
+    """Review R3 #1: a launch whose script output never came back (what
+    `adb exec-in` did on the phones) is an error right away, not a silent
+    wait for health checks."""
+    p, remote = phone
+    remote.launch_lost = True
+    with pytest.raises(sv.AdbError, match="did not confirm"):
+        p.start()
+
+
+def test_auto_recovery_restarts_via_verified_launch(phone, monkeypatch):
+    """Review R3 #1: the watch loop's restart goes through the same launch."""
+    p, remote = phone
+    p.cfg.watch.failures_before_restart = 1
+    p.cfg.watch.min_restart_gap_s = 0
+    health = iter([None])                           # first check fails, then healthy
+    monkeypatch.setattr(p, "healthy", lambda timeout_s=2.0: next(health, {"ok": True}))
+
+    class Done(Exception):
+        pass
+
+    def sleep(s):
+        if s == p.cfg.watch.interval_s:
+            raise Done
+    monkeypatch.setattr(sv.time, "sleep", sleep)
+    with pytest.raises(Done):
+        sv.watch(p.cfg, [p])
+    assert len(remote.started_with) == 1 and remote.pid == 4242
+    assert ("shell", "-T", "sh") in [a for a, _ in remote.calls]
 
 
 def test_upgrade_while_running_then_restart(phone, tmp_path):
@@ -263,6 +319,26 @@ def test_token_never_in_argv_logs_or_errors(monkeypatch, caplog):
         assert secret not in str(exc.value)
     assert all(secret not in " ".join(a) for a in argvs)
     assert secret not in caplog.text
+
+
+@pytest.mark.parametrize("yaml_text", [
+    "server_args: [--token, SECRET-123, --daemon]\n",          # odd length
+    "server_args: [--token, SECRET-123]\n",
+    "server_args: [SECRET-123, x]\n",                          # misaligned
+    "server_args: [--perf, --x, SECRET-123]\n",
+    "token: SECRET-123\nremote_dir: /data/local/tmp\n",
+    "token: 'SECRET-123\nphones: []\n",                       # broken YAML
+])
+def test_config_errors_never_echo_values(tmp_path, capsys, yaml_text):
+    """Review R3 #2: config errors describe the format, never the values."""
+    f = tmp_path / "s.yaml"
+    f.write_text(yaml_text)
+    with pytest.raises(ValueError) as exc:
+        sv.load_config(str(f))
+    assert "SECRET" not in "".join(traceback.format_exception(exc.value))
+    assert sv.main(["-c", str(f), "status"]) == 2
+    err = capsys.readouterr().err
+    assert "config error" in err and "SECRET" not in err
 
 
 def test_token_from_env(tmp_path, monkeypatch):
