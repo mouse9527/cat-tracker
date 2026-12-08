@@ -1,0 +1,7 @@
+build-host/
+build-android/
+phone-npu/dist/
+qairt/
+__pycache__/
+*.egg-info/
+.pytest_cache/
