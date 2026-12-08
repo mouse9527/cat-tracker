@@ -2,16 +2,24 @@
 probes and the CPU fallback, all inside one deadline.
 
 Routing cost (lower wins) for each healthy backend:
-    max(ewma_latency_ms, LATENCY_FLOOR_MS) * (1 + inflight) * (1 + 5 * error_rate) / weight
-so a faster, idle, reliable, higher-weight phone is preferred, and load
-spreads when one is busy.  Latency below the floor is treated as equal:
-single-digit-ms differences are noise next to the 180 ms budget, and without
-the floor a backend measured at ~0 ms (loopback, or a coarse clock) would win
-regardless of weight.  A backend with no measurement yet - new, or just
-closed again after an outage (its old latency is forgotten) - counts as the
-floor, i.e. optimistic, so the preferred phone takes traffic back at once.
-mouse-mi-14 gets a lower static weight because mobile-mcp also uses it
-(Owner decision 2026-12-08).
+    max(latency, timeout_ms * FAST_FRACTION) * (1 + inflight) * (1 + 5 * error_rate) / weight
+latency = smoothed latency of recent successes (ewma), or 0 if unknown/stale.
+
+Intent: weight is the preference (sakura 1.0 > mouse 0.4, because mobile-mcp
+also uses mouse - Owner decision 2026-12-08); breakers handle dead phones;
+latency only matters once a phone gets genuinely slow, and in-flight load
+spreads overflow.  Hence:
+  * Latency below half the attempt timeout (40 ms of 80) counts as "fast
+    enough" and is treated as equal.  Smaller differences are jitter (Wi-Fi,
+    loopback, coarse clocks), and letting them decide made routing flip to
+    the low-weight phone and stay there.  A phone only loses its weight
+    advantage when its latency approaches its timeout.
+  * A latency estimate older than STALE_ESTIMATE_S is forgotten.  A backend
+    that is not chosen never gets a fresh measurement, so a single slow spike
+    would otherwise keep the preferred phone sidelined forever; forgetting
+    makes it get retried within seconds (and re-measured).
+  * When a breaker closes again the old estimate is dropped too, so the
+    preferred phone takes traffic back at once after an outage.
 
 Breaker per backend:
     closed --(failure_threshold consecutive failures, requests or probes)--> open
@@ -39,7 +47,8 @@ log = logging.getLogger("catgw.pool")
 
 CLOSED, HALF_OPEN, OPEN = "closed", "half_open", "open"
 _STATE_VALUE = {CLOSED: 0, HALF_OPEN: 1, OPEN: 2}
-LATENCY_FLOOR_MS = 10.0
+FAST_FRACTION = 0.5        # latency below timeout_ms * this counts as equal
+STALE_ESTIMATE_S = 5.0     # forget latency not refreshed by a success for this long
 
 
 class Backend(Protocol):
@@ -75,8 +84,12 @@ class BackendState:
         self.last_health: dict[str, Any] = {}
         self.last_probe = 0.0
 
-    def cost(self) -> float:
-        base = max(self.ewma_ms if self.ewma_ms is not None else 0.0, LATENCY_FLOOR_MS)
+    def cost(self, now: float | None = None) -> float:
+        now = time.monotonic() if now is None else now
+        lat = self.ewma_ms
+        if lat is None or now - self.last_ok > STALE_ESTIMATE_S:
+            lat = 0.0
+        base = max(lat, self.cfg.timeout_ms * FAST_FRACTION)
         return base * (1 + self.inflight) * (1 + 5 * self.err_rate) / max(self.cfg.weight, 1e-3)
 
     def snapshot(self) -> dict[str, Any]:
@@ -88,6 +101,7 @@ class BackendState:
             "weight": self.cfg.weight,
             "inflight": self.inflight,
             "ewma_ms": None if self.ewma_ms is None else round(self.ewma_ms, 2),
+            "cost": round(self.cost(), 2),
             "error_rate": round(self.err_rate, 3),
             "consecutive_failures": self.consecutive_failures,
             "last_error": self.last_error,
@@ -137,7 +151,8 @@ class Pool:
                          and s.inflight < s.cfg.max_inflight]
                 if not cands:
                     break
-                s = min(cands, key=lambda x: x.cost())
+                now = time.monotonic()
+                s = min(cands, key=lambda x: x.cost(now))
                 s.inflight += 1
             tried.add(s.name)
             attempts += 1

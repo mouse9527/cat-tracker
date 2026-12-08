@@ -169,3 +169,40 @@ def test_recovered_backend_takes_traffic_back():
     pool.probe_once(sa)
     assert sa.state == CLOSED and sa.err_rate == 0.0 and sa.ewma_ms is None
     assert pool.infer(b"x", deadline()).backend == "sakura"
+
+
+def test_jitter_below_half_timeout_keeps_preferred_phone():
+    """Regression (M-667, Mouse-PC): sakura ~43 ms vs mouse ~20 ms on a slow
+    loopback flipped routing to mouse.  Both are 'fast enough' (< 40 ms of an
+    80 ms timeout band), so weight decides - even with one request in flight."""
+    a, b = Stub("sakura"), Stub("mouse")
+    pool = make_pool([a, b], [1.0, 0.4])
+    now = time.monotonic()
+    sa, sb = pool.states
+    sa.ewma_ms, sa.last_ok = 43.0, now
+    sb.ewma_ms, sb.last_ok = 20.0, now
+    assert sa.cost(now) < sb.cost(now)
+    sa.inflight = 1
+    assert sa.cost(now) < sb.cost(now)
+    sa.inflight = 0
+    assert pool.infer(b"x", deadline()).backend == "sakura"
+
+
+def test_genuinely_slow_preferred_phone_yields_while_fresh():
+    a, b = Stub("sakura"), Stub("mouse")
+    pool = make_pool([a, b], [1.0, 0.4])
+    now = time.monotonic()
+    sa, sb = pool.states
+    sa.ewma_ms, sa.last_ok = 120.0, now   # slow, freshly measured
+    sb.ewma_ms, sb.last_ok = 20.0, now
+    assert sb.cost(now) < sa.cost(now)
+
+
+def test_stale_latency_estimate_is_forgotten():
+    a, b = Stub("sakura"), Stub("mouse")
+    pool = make_pool([a, b], [1.0, 0.4])
+    sa, sb = pool.states
+    now = time.monotonic()
+    sa.ewma_ms, sa.last_ok = 120.0, now - 10   # slow spike long ago, never re-measured
+    sb.ewma_ms, sb.last_ok = 20.0, now
+    assert pool.infer(b"x", deadline()).backend == "sakura"
