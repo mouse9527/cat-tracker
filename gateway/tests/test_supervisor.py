@@ -97,7 +97,7 @@ class FakeRemote:
             return f"{sv.LAUNCH_MARKER} {self.pid}\n"
         if "|| echo missing" in script:
             return "".join(f"missing {name}\n" for path, name in
-                           re.findall(r"\[ -s (\S+) \] \|\| echo missing (\S+)", script)
+                           re.findall(r"\[ -s ([^;\s]+) \] \|\| echo missing ([^;\s]+)", script)
                            if path not in self.files)
         if self.pid and script.startswith(f"pid={self.pid};"):
             if not self.exe_deleted or f"{EXE} (deleted)" in script:
