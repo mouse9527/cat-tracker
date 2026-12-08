@@ -36,6 +36,8 @@ log = logging.getLogger("catgw.supervisor")
 
 BINARY = "cat-npu-server"
 SAFE_NAME = re.compile(r"^[A-Za-z0-9._-]+$")
+# The only phone directory the maintainer authorised (task decision 4).
+AUTHORIZED_DIR = "/data/local/tmp/cat-npu"
 
 
 @dataclass
@@ -66,6 +68,7 @@ class SupervisorConfig:
     watch: WatchConfig = field(default_factory=WatchConfig)
     bark_url: str = ""
     command_timeout_s: float = 60.0
+    token: str = ""             # shared secret for the phone API; env CAT_NPU_TOKEN wins
 
 
 def load_config(path: str) -> SupervisorConfig:
@@ -76,11 +79,24 @@ def load_config(path: str) -> SupervisorConfig:
     cfg = SupervisorConfig(phones=phones, watch=watch, **d)
     if os.environ.get("BARK_URL"):
         cfg.bark_url = os.environ["BARK_URL"]
-    if not cfg.remote_dir.startswith("/data/local/tmp/") or ".." in cfg.remote_dir:
-        raise ValueError("remote_dir must stay under /data/local/tmp/")
+    if os.environ.get("CAT_NPU_TOKEN"):
+        cfg.token = os.environ["CAT_NPU_TOKEN"]
+    validate(cfg)
+    return cfg
+
+
+def validate(cfg: SupervisorConfig) -> None:
+    d = cfg.remote_dir.rstrip("/")
+    parts = d.split("/")
+    if ".." in parts or "." in parts or "//" in cfg.remote_dir or not (
+            d == AUTHORIZED_DIR or d.startswith(AUTHORIZED_DIR + "/")):
+        raise ValueError(f"remote_dir must be {AUTHORIZED_DIR} (or below it), got {cfg.remote_dir!r}")
+    cfg.remote_dir = d
     if not SAFE_NAME.match(cfg.model_file):
         raise ValueError("model_file must be a plain file name")
-    return cfg
+    if "--token" in cfg.server_args:
+        raise ValueError("set the token with `token:` / CAT_NPU_TOKEN, not in server_args, "
+                         "so health checks use it too")
 
 
 class AdbError(RuntimeError):
@@ -89,10 +105,12 @@ class AdbError(RuntimeError):
 
 class Phone:
     def __init__(self, cfg: SupervisorConfig, pc: PhoneConfig):
+        validate(cfg)
         self.cfg = cfg
         self.pc = pc
         self.dir = cfg.remote_dir.rstrip("/")
         self.http = urllib3.PoolManager(retries=False)
+        self.headers = {"X-Cat-Npu-Token": cfg.token} if cfg.token else {}
 
     # ------------------------------------------------------------- adb plumbing
     def _adb(self, *adb_args: str, stdin: bytes | None = None, timeout: float | None = None) -> str:
@@ -151,20 +169,39 @@ class Phone:
             pushed.append(name)
             log.info("[%s] pushed %s (%d bytes, sha256 %s)", self.pc.name, name, len(data),
                      digest[:12])
+        if pushed:
+            pid = self.process()
+            if pid:
+                log.warning("[%s] pid %d keeps running the old files until `restart`",
+                            self.pc.name, pid)
         return pushed
 
+    def _is_ours(self, pid_expr: str) -> str:
+        """Shell test: /proc/<pid>/exe is our binary.  After `deploy` replaced
+        the file under a running instance the kernel reports it as
+        '<path> (deleted)'; that is still our process and must stay stoppable."""
+        exe = self.path(BINARY)
+        return (f"{{ e=$(readlink /proc/{pid_expr}/exe 2>/dev/null); "
+                f"[ \"$e\" = {shlex.quote(exe)} ] || [ \"$e\" = {shlex.quote(exe + ' (deleted)')} ]; }}")
+
     def _pid_check_script(self) -> str:
-        exe = shlex.quote(self.path(BINARY))
         pidfile = shlex.quote(self.path("server.pid"))
+        exe = shlex.quote(self.path(BINARY))
         return (f"pid=$(cat {pidfile} 2>/dev/null); "
-                f"if [ -n \"$pid\" ] && [ \"$(readlink /proc/$pid/exe 2>/dev/null)\" = {exe} ]; "
-                "then echo running $pid; else echo stopped; fi")
+                f"if [ -n \"$pid\" ] && {self._is_ours('$pid')}; then "
+                f"if [ \"$(readlink /proc/$pid/exe 2>/dev/null)\" = {exe} ]; "
+                "then echo running $pid; else echo outdated $pid; fi; "
+                "else echo stopped; fi")
+
+    def process_info(self) -> tuple[int | None, bool]:
+        """(pid, outdated): outdated = running an old binary replaced by deploy."""
+        out = self.shell(self._pid_check_script()).strip().split()
+        if len(out) == 2 and out[0] in ("running", "outdated") and out[1].isdigit():
+            return int(out[1]), out[0] == "outdated"
+        return None, False
 
     def process(self) -> int | None:
-        out = self.shell(self._pid_check_script()).strip().split()
-        if len(out) == 2 and out[0] == "running" and out[1].isdigit():
-            return int(out[1])
-        return None
+        return self.process_info()[0]
 
     def files_present(self) -> bool:
         names = [BINARY, self.cfg.model_file, "libQnnHtp.so", "libQnnSystem.so"]
@@ -172,9 +209,13 @@ class Phone:
         return self.shell(f"{script} && echo yes || echo no").strip() == "yes"
 
     def start(self) -> int | None:
-        pid = self.process()
+        pid, outdated = self.process_info()
         if pid:
-            log.info("[%s] already running (pid %d)", self.pc.name, pid)
+            if outdated:
+                log.warning("[%s] pid %d runs a binary that deploy has replaced; "
+                            "use `restart` to switch", self.pc.name, pid)
+            else:
+                log.info("[%s] already running (pid %d)", self.pc.name, pid)
             return pid
         d = shlex.quote(self.dir)
         adsp = shlex.quote(f"{self.dir};/vendor/lib/rfsa/adsp;/vendor/dsp/cdsp;/odm/lib/rfsa/adsp")
@@ -191,7 +232,8 @@ class Phone:
         cmd = " ".join(shlex.quote(a) for a in args)
         # setsid + nohup + redirected stdio: detached from the adb session, so
         # `adb disconnect` or the pod's adb server going away does not kill it.
-        script = (f"cd {d} && LD_LIBRARY_PATH={d} ADSP_LIBRARY_PATH={adsp} "
+        token_env = f"CAT_NPU_TOKEN={shlex.quote(self.cfg.token)} " if self.cfg.token else ""
+        script = (f"cd {d} && {token_env}LD_LIBRARY_PATH={d} ADSP_LIBRARY_PATH={adsp} "
                   f"setsid nohup {cmd} > {shlex.quote(self.path('nohup.out'))} 2>&1 < /dev/null &")
         self.shell(script)
         for _ in range(40):  # model load + warm-up take well under 10 s
@@ -208,21 +250,22 @@ class Phone:
         pid = self.process()
         if not pid:
             return False
-        exe = shlex.quote(self.path(BINARY))
+        ours = self._is_ours("$pid")
         # Re-verify the pid right before each signal.
         self.shell(
-            f"pid={pid}; [ \"$(readlink /proc/$pid/exe 2>/dev/null)\" = {exe} ] && kill $pid; "
+            f"pid={pid}; {ours} && kill $pid; "
             "for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do "
             "[ -d /proc/$pid ] || break; sleep 0.25; done; "
-            f"[ -d /proc/$pid ] && [ \"$(readlink /proc/$pid/exe 2>/dev/null)\" = {exe} ] "
-            "&& kill -9 $pid; true")
+            f"[ -d /proc/$pid ] && {ours} && kill -9 $pid; true")
+        if self.process() == pid:
+            raise AdbError(f"pid {pid} is still running after SIGKILL")
         log.info("[%s] stopped pid %d", self.pc.name, pid)
         return True
 
     def healthy(self, timeout_s: float = 2.0) -> dict[str, Any] | None:
         try:
             r = self.http.request("GET", self.pc.url.rstrip("/") + "/healthz",
-                                  timeout=urllib3.Timeout(total=timeout_s))
+                                  headers=self.headers, timeout=urllib3.Timeout(total=timeout_s))
             info = json.loads(r.data.decode("utf-8"))
             return info if r.status == 200 and info.get("ok") else None
         except Exception:  # noqa: BLE001
@@ -324,9 +367,10 @@ def main(argv: list[str] | None = None) -> int:
                 p.stop()
                 print(f"{p.pc.name}: running pid {p.start()}")
             elif args.cmd == "status":
-                pid = p.process()
+                pid, outdated = p.process_info()
                 info = p.healthy()
-                print(json.dumps({"phone": p.pc.name, "pid": pid, "health": info}, indent=2))
+                print(json.dumps({"phone": p.pc.name, "pid": pid, "outdated_binary": outdated,
+                                  "health": info}, indent=2))
             elif args.cmd == "logs":
                 print(p.shell(f"tail -n 50 {shlex.quote(p.path('server.log'))} 2>/dev/null; true"))
         except (AdbError, OSError) as exc:

@@ -18,6 +18,7 @@ dependencies = [
 [project.optional-dependencies]
 cpu = ["onnxruntime>=1.18"]
 test = ["pytest>=8"]
+sim = ["Pillow>=10"]   # frigate_sim.py --image with JPEG/PNG
 
 [tool.setuptools]
 packages = ["catgw"]

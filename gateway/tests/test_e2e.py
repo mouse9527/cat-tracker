@@ -38,6 +38,36 @@ def test_float_nchw_input_is_accepted(start_gateway, fake_phone):
     assert st.passed(15), st.summary()
 
 
+def test_known_frame_separates_cat_from_empty_replies(start_gateway, fake_phone, tmp_path):
+    """Review R1 #5: with --image of a known cat frame and --expect-class, an
+    empty reply (gateway budget / fallback) fails the run, while random
+    pixels - which a real model sees nothing in - can not prove anything."""
+    import hashlib
+
+    import numpy as np
+    from frigate_sim import load_image
+
+    img = np.random.default_rng(7).integers(0, 256, size=(480, 640, 3), dtype=np.uint8)
+    p = tmp_path / "cat.npy"
+    np.save(p, img)
+    _, state, url = fake_phone()
+    state.cat_frame_sha = hashlib.sha256(load_image(str(p), 640, 640).tobytes()).hexdigest()
+    gw = start_gateway([{"name": "phone-a", "url": url}])
+
+    st = run_sim(gw.endpoint, n=20, expect_class=15, image=str(p))
+    assert st.passed(15) and st.ok == 20, st.summary()
+    assert state.last_input_sha == state.cat_frame_sha   # the frame reached the phone as-is
+
+    st = run_sim(gw.endpoint, n=20, expect_class=15)     # noise: model finds nothing
+    assert st.timeouts == 0 and st.protocol_errors == 0
+    assert st.empty == 20 and st.missing_class == 20 and not st.passed(15)
+
+    state.mode = "down"                                  # gateway answers empty boxes
+    st = run_sim(gw.endpoint, n=10, expect_class=15, image=str(p))
+    assert st.timeouts == 0, st.summary()
+    assert st.missing_class == 10 and not st.passed(15)
+
+
 def test_handshake_with_model_upload(start_gateway, fake_phone):
     """If a Frigate build insists on uploading the model, accept and ignore it."""
     import zmq

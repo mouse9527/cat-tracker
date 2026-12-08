@@ -7,10 +7,16 @@ changed at runtime: POST /control?mode=ok|down|slow|error&latency_ms=N
   slow   sleep latency_ms before answering
   error  HTTP 500
   down   close the connection without answering
+
+Like a real model, it can be told to see the cat only in one known frame:
+State.cat_frame_sha = sha256 of that frame's RGB bytes -> every other input
+gets an all-zero (empty) reply.  The last input's hash is kept in
+State.last_input_sha so tests can check what actually reached the phone.
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import struct
 import threading
@@ -21,10 +27,10 @@ from urllib.parse import parse_qs, urlparse
 ROWS = [[15, 0.9, 0.375, 0.34375, 0.625, 0.65625], [0, 0.6, 0.078, 0.117, 0.234, 0.195]]
 
 
-def detections_bytes() -> bytes:
+def detections_bytes(rows=ROWS) -> bytes:
     flat = []
     for i in range(20):
-        flat.extend(ROWS[i] if i < len(ROWS) else [0.0] * 6)
+        flat.extend(rows[i] if i < len(rows) else [0.0] * 6)
     return struct.pack("<120f", *flat)
 
 
@@ -34,11 +40,14 @@ class State:
         self.latency_ms = latency_ms
         self.requests = 0
         self.width, self.height = width, height
+        self.cat_frame_sha: str | None = None
+        self.last_input_sha: str | None = None
         self.lock = threading.Lock()
 
 
 def make_handler(state: State):
     reply = detections_bytes()
+    empty = detections_bytes([])
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -90,7 +99,10 @@ def make_handler(state: State):
             if len(body) != state.width * state.height * 3:
                 self._send(400, b"bad size\n", "text/plain")
                 return
-            self._send(200, reply)
+            sha = hashlib.sha256(body).hexdigest()
+            state.last_input_sha = sha
+            seen = state.cat_frame_sha is None or sha == state.cat_frame_sha
+            self._send(200, reply if seen else empty)
 
         def do_GET(self):  # noqa: N802
             if self.path.startswith("/healthz"):
