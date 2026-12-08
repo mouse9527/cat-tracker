@@ -35,6 +35,10 @@ from .alerts import Alerter
 log = logging.getLogger("catgw.supervisor")
 
 BINARY = "cat-npu-server"
+# Runtime libraries the service needs to start on the HTP (v75 = Snapdragon
+# 8 Gen 3).  The skel is loaded by the DSP via ADSP_LIBRARY_PATH: without it
+# the server starts and then fails, so it counts as required like the rest.
+RUNTIME_LIBS = ("libQnnHtp.so", "libQnnSystem.so", "libQnnHtpV75Stub.so", "libQnnHtpV75Skel.so")
 SAFE_NAME = re.compile(r"^[A-Za-z0-9._-]+$")
 # The only phone directory the maintainer authorised (task decision 4).
 AUTHORIZED_DIR = "/data/local/tmp/cat-npu"
@@ -140,6 +144,10 @@ def validate_server_args(args: list[str]) -> None:
 
 class AdbError(RuntimeError):
     pass
+
+
+class BundleError(RuntimeError):
+    """The local bundle can not provide what has to be pushed."""
 
 
 class Phone:
@@ -270,10 +278,19 @@ class Phone:
     def process(self) -> int | None:
         return self.process_info()[0]
 
+    def required_files(self) -> list[str]:
+        return [BINARY, self.cfg.model_file, *RUNTIME_LIBS]
+
+    def missing_files(self) -> list[str]:
+        """Files needed to start that are not on the phone (empty = complete)."""
+        script = "; ".join(f"[ -s {shlex.quote(self.path(n))} ] || echo missing {n}"
+                           for n in self.required_files())
+        out = self.shell(f"{script}; true")
+        return [line.split(None, 1)[1] for line in out.splitlines()
+                if line.startswith("missing ") and len(line.split(None, 1)) == 2]
+
     def files_present(self) -> bool:
-        names = [BINARY, self.cfg.model_file, "libQnnHtp.so", "libQnnSystem.so"]
-        script = " && ".join(f"[ -f {shlex.quote(self.path(n))} ]" for n in names)
-        return self.shell(f"{script} && echo yes || echo no").strip() == "yes"
+        return not self.missing_files()
 
     def start(self) -> int | None:
         pid, outdated = self.process_info()
@@ -355,15 +372,24 @@ class Phone:
 
 
 def bundle_files(cfg: SupervisorConfig, bundle: str, model: str | None) -> dict[str, str]:
+    """remote name -> local path for a bundle directory (the Actions artifact)
+    plus, optionally, the model.  Raises BundleError naming what is missing,
+    so a half-filled bundle is never pushed as if it were complete."""
+    if not os.path.isdir(bundle):
+        raise BundleError(f"bundle directory {bundle} does not exist")
     files = {}
     for name in sorted(os.listdir(bundle)):
         p = os.path.join(bundle, name)
         if os.path.isfile(p) and SAFE_NAME.match(name):
             files[name] = p
-    if BINARY not in files:
-        raise SystemExit(f"{bundle} has no {BINARY}")
+    missing = [n for n in (BINARY, *RUNTIME_LIBS) if n not in files]
     if model:
-        files[cfg.model_file] = model
+        if os.path.isfile(model):
+            files[cfg.model_file] = model
+        else:
+            missing.append(f"model {model}")
+    if missing:
+        raise BundleError(f"bundle is missing {', '.join(missing)} (bundle dir {bundle})")
     return files
 
 
@@ -388,13 +414,17 @@ def watch(cfg: SupervisorConfig, phones: list[Phone]) -> None:
             if time.monotonic() - last_restart[name] < cfg.watch.min_restart_gap_s:
                 continue
             try:
-                if not p.files_present():
+                missing = p.missing_files()
+                if missing:
                     if not cfg.bundle_dir:
                         alerter.notify(f"phone-files:{name}", f"cat-npu: {name} files missing",
-                                       "no bundle_dir configured; deploy manually")
+                                       f"missing on phone: {', '.join(missing)}; "
+                                       "no bundle_dir configured, deploy manually")
                         continue
-                    p.deploy(bundle_files(cfg, cfg.bundle_dir,
-                                          os.path.join(cfg.bundle_dir, cfg.model_file)))
+                    model = os.path.join(cfg.bundle_dir, cfg.model_file)
+                    if cfg.model_file not in missing and not os.path.isfile(model):
+                        model = None  # the phone has it; bundle_dir need not
+                    p.deploy(bundle_files(cfg, cfg.bundle_dir, model))
                 last_restart[name] = time.monotonic()
                 if p.process():
                     p.stop()
@@ -407,6 +437,17 @@ def watch(cfg: SupervisorConfig, phones: list[Phone]) -> None:
                 log.error("[%s] cannot act via adb: %s", name, exc)
                 alerter.notify(f"phone-unreachable:{name}", f"cat-npu: {name} unreachable",
                                str(exc)[:200])
+            except BundleError as exc:
+                # Nothing to redeploy from (e.g. the model is not in bundle_dir
+                # yet): alert and keep watching the other phones.
+                log.error("[%s] cannot redeploy: %s", name, exc)
+                alerter.notify(f"phone-files:{name}", f"cat-npu: {name} files missing",
+                               f"{exc}"[:200])
+            except Exception as exc:  # noqa: BLE001
+                # Never let one phone's problem stop the watch for the others.
+                log.exception("[%s] recovery failed", name)
+                alerter.notify(f"phone-error:{name}", f"cat-npu: {name} recovery failed",
+                               p._redact(f"{type(exc).__name__}: {exc}")[:200])
         time.sleep(cfg.watch.interval_s)
 
 
@@ -459,7 +500,7 @@ def main(argv: list[str] | None = None) -> int:
                                   "health": info}, indent=2))
             elif args.cmd == "logs":
                 print(p.shell(f"tail -n 50 {shlex.quote(p.path('server.log'))} 2>/dev/null; true"))
-        except (AdbError, OSError) as exc:
+        except (AdbError, BundleError, OSError) as exc:
             print(f"{p.pc.name}: {exc}", file=sys.stderr)
             rc = 1
     return rc
