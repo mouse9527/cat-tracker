@@ -1,0 +1,141 @@
+import time
+
+import numpy as np
+
+from catgw.config import BackendConfig, BreakerConfig
+from catgw.metrics import Metrics
+from catgw.pool import CLOSED, HALF_OPEN, OPEN, Pool
+
+DET = np.zeros((20, 6), np.float32)
+DET[0] = [15, 0.9, 0.1, 0.1, 0.5, 0.5]
+
+
+class Stub:
+    def __init__(self, name, latency_s=0.0, fail=False):
+        self.name = name
+        self.latency_s = latency_s
+        self.fail = fail
+        self.healthy = True
+        self.calls = 0
+
+    def infer(self, payload, timeout_s):
+        self.calls += 1
+        if self.latency_s:
+            time.sleep(min(self.latency_s, timeout_s))
+            if self.latency_s > timeout_s:
+                raise TimeoutError("timed out")
+        if self.fail:
+            raise ConnectionRefusedError("refused")
+        return DET
+
+    def health(self, timeout_s):
+        if not self.healthy:
+            raise ConnectionRefusedError("down")
+        return {"ok": True, "cpu_temp_max_c": 40.0}
+
+
+def make_pool(stubs, weights=None, cpu=None, **breaker):
+    weights = weights or [1.0] * len(stubs)
+    cfgs = [BackendConfig(name=s.name, url="", weight=w, timeout_ms=80)
+            for s, w in zip(stubs, weights)]
+    b = BreakerConfig(**breaker)
+    return Pool(list(zip(stubs, cfgs)), b, Metrics(), cpu=cpu, cpu_min_budget_ms=50)
+
+
+def deadline(ms=180):
+    return time.monotonic() + ms / 1000
+
+
+def test_prefers_higher_weight():
+    a, b = Stub("sakura"), Stub("mouse")
+    pool = make_pool([a, b], [1.0, 0.4])
+    for _ in range(20):
+        assert pool.infer(b"x", deadline()).backend == "sakura"
+    assert b.calls == 0
+
+
+def test_failover_within_one_request_and_breaker_opens():
+    a, b = Stub("sakura", fail=True), Stub("mouse")
+    pool = make_pool([a, b], [1.0, 0.4], failure_threshold=2)
+    r = pool.infer(b"x", deadline())
+    assert r.backend == "mouse" and r.attempts == 2 and r.errors
+    pool.infer(b"x", deadline())
+    assert pool.states[0].state == OPEN
+    calls = a.calls
+    for _ in range(5):
+        assert pool.infer(b"x", deadline()).backend == "mouse"
+    assert a.calls == calls  # open backend gets no traffic
+
+
+def test_hanging_backend_stays_within_budget():
+    a, b = Stub("sakura", latency_s=1.0), Stub("mouse")
+    pool = make_pool([a, b], [1.0, 0.4])
+    t0 = time.monotonic()
+    r = pool.infer(b"x", deadline(180))
+    took = time.monotonic() - t0
+    assert r.backend == "mouse"
+    assert took < 0.18
+
+
+def test_all_down_returns_empty_before_deadline():
+    a = Stub("sakura", fail=True)
+    pool = make_pool([a])
+    t0 = time.monotonic()
+    r = pool.infer(b"x", deadline())
+    assert r.backend is None and not r.detections.any()
+    assert time.monotonic() - t0 < 0.18
+
+
+def test_cpu_fallback_used_when_phones_unavailable():
+    a = Stub("sakura", fail=True)
+    cpu = Stub("cpu")
+    pool = make_pool([a], cpu=cpu)
+    r = pool.infer(b"x", deadline())
+    assert r.backend == "cpu"
+
+
+def test_probe_recovery_open_half_open_closed():
+    a = Stub("sakura", fail=True)
+    pool = make_pool([a], failure_threshold=2, open_seconds=0.0, half_open_successes=2)
+    s = pool.states[0]
+    pool.infer(b"x", deadline())
+    pool.infer(b"x", deadline())
+    assert s.state == OPEN
+    a.healthy = False
+    pool.probe_once(s)
+    assert s.state == OPEN
+    a.healthy, a.fail = True, False
+    pool.probe_once(s)
+    assert s.state == HALF_OPEN
+    pool.probe_once(s)
+    assert s.state == CLOSED
+    assert pool.infer(b"x", deadline()).backend == "sakura"
+
+
+def test_half_open_failure_reopens():
+    a = Stub("sakura", fail=True)
+    pool = make_pool([a], failure_threshold=1, open_seconds=0.0, half_open_successes=3)
+    s = pool.states[0]
+    pool.infer(b"x", deadline())
+    pool.probe_once(s)
+    assert s.state == HALF_OPEN
+    a.healthy = False
+    pool.probe_once(s)
+    assert s.state == OPEN
+
+
+def test_closed_probe_failures_open_without_traffic():
+    a, b = Stub("sakura"), Stub("mouse")
+    pool = make_pool([a, b], failure_threshold=2)
+    a.healthy = False
+    pool.probe_once(pool.states[0])
+    pool.probe_once(pool.states[0])
+    assert pool.states[0].state == OPEN
+
+
+def test_least_inflight_spreads_load():
+    a, b = Stub("sakura"), Stub("mouse")
+    pool = make_pool([a, b], [1.0, 1.0])
+    pool.states[0].ewma_ms = pool.states[1].ewma_ms = 10.0
+    pool.states[0].inflight = 1
+    assert pool.infer(b"x", deadline()).backend == "mouse"

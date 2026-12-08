@@ -1,0 +1,24 @@
+# Example supervisor config.  In the cluster kubectl runs with a
+# ServiceAccount allowed to `exec` into ai/phone-*; from a workstation use
+# kubectl: [ssh, root@master, kubectl].
+kubectl: [kubectl]
+remote_dir: /data/local/tmp/cat-npu
+port: 18080
+model_file: yolov8n_w8a8_v75.bin
+server_args: [--perf, high, --threads, "4"]
+bundle_dir: ""                 # set to the unpacked Actions bundle (+ model) to allow redeploy
+watch:
+  interval_s: 10
+  failures_before_restart: 3
+  min_restart_gap_s: 60
+phones:
+  - name: sakura
+    namespace: ai
+    target: deploy/phone-sakura
+    adb_serial: sakura-mi-14.lan:5555
+    url: http://sakura-mi-14.lan:18080
+  - name: mouse
+    namespace: ai
+    target: deploy/phone-mouse
+    adb_serial: mouse-mi-14.lan:5555
+    url: http://mouse-mi-14.lan:18080

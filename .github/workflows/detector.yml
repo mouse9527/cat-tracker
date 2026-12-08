@@ -1,0 +1,107 @@
+name: detector (phone-npu + gateway)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  QAIRT_VERSION: "2.47.0.260601"
+
+jobs:
+  phone-host:
+    name: phone-npu host build + unit tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: cmake -S phone-npu -B build-host -DCMAKE_BUILD_TYPE=Release -DCAT_NPU_VERSION=${GITHUB_SHA::8}
+      - name: Build
+        run: cmake --build build-host -j"$(nproc)"
+      - name: Unit tests
+        run: ctest --test-dir build-host --output-on-failure
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cat-npu-server-host
+          path: build-host/cat-npu-server
+          retention-days: 7
+
+  gateway:
+    name: gateway tests + Frigate protocol conformance
+    runs-on: ubuntu-24.04
+    needs: phone-host
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install
+        run: pip install "./gateway[test]"
+      - uses: actions/download-artifact@v4
+        with:
+          name: cat-npu-server-host
+          path: bin
+      - run: chmod +x bin/cat-npu-server
+      - name: pytest (unit, end-to-end, failover)
+        working-directory: gateway
+        env:
+          CAT_NPU_SERVER_BIN: ${{ github.workspace }}/bin/cat-npu-server
+        run: python -m pytest -v -s --durations=10
+      - name: Protocol script - 1000 requests through gateway to the C++ server
+        run: |
+          set -euo pipefail
+          bin/cat-npu-server --fake --host 127.0.0.1 --port 18080 --log server.log &
+          cat > gw.yaml <<'EOF'
+          listen: tcp://127.0.0.1:5555
+          http_host: 127.0.0.1
+          http_port: 9100
+          backends:
+            - name: sakura
+              url: http://127.0.0.1:18080
+          EOF
+          (cd gateway && python -m catgw --config ../gw.yaml > ../gateway.log 2>&1 &)
+          for i in $(seq 50); do curl -fs http://127.0.0.1:18080/healthz >/dev/null && curl -fs http://127.0.0.1:9100/readyz >/dev/null && break; sleep 0.2; done
+          python gateway/tools/frigate_sim.py --endpoint tcp://127.0.0.1:5555 -n 1000 --expect-class 15 --json conformance.json
+          curl -fs http://127.0.0.1:9100/status
+          curl -fs http://127.0.0.1:9100/metrics | grep -E '^catgw_(frigate_requests|backend_requests)_total'
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: conformance-report
+          path: |
+            conformance.json
+            gateway.log
+            server.log
+          retention-days: 30
+
+  phone-android:
+    name: phone-npu Android build (NDK + QNN) and bundle
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Cache QAIRT subset
+        id: qairt-cache
+        uses: actions/cache@v4
+        with:
+          path: qairt
+          key: qairt-${{ env.QAIRT_VERSION }}-v75-headers-libs
+      - name: Fetch QNN headers + v75 runtime libs (HTTP range, ~30 MB of the 2.3 GB SDK)
+        if: steps.qairt-cache.outputs.cache-hit != 'true'
+        run: python3 phone-npu/scripts/fetch_qairt.py --version "$QAIRT_VERSION" --dest qairt --headers --runtime-libs 75
+      - name: Build
+        env:
+          QAIRT_DIR: ${{ github.workspace }}/qairt
+          VERSION: ${{ github.sha }}
+        run: |
+          export ANDROID_NDK="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
+          echo "NDK: $ANDROID_NDK"
+          phone-npu/scripts/build_android.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cat-npu-bundle
+          path: phone-npu/dist/cat-npu-bundle
+          retention-days: 30
