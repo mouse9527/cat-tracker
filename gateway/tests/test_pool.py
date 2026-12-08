@@ -139,3 +139,33 @@ def test_least_inflight_spreads_load():
     pool.states[0].ewma_ms = pool.states[1].ewma_ms = 10.0
     pool.states[0].inflight = 1
     assert pool.infer(b"x", deadline()).backend == "mouse"
+
+
+def test_near_zero_latency_does_not_override_weight():
+    """Regression (M-667): a backend measured at ~0 ms (loopback / coarse
+    clock) used to win against an unmeasured higher-weight one forever."""
+    a, b = Stub("sakura"), Stub("mouse")
+    pool = make_pool([a, b], [1.0, 0.4])
+    pool.states[1].ewma_ms = 0.0
+    assert pool.infer(b"x", deadline()).backend == "sakura"
+
+
+def test_recovered_backend_takes_traffic_back():
+    """Regression (M-667): after open -> half_open -> closed the preferred
+    phone must get traffic again, even if it was slower before the outage."""
+    a, b = Stub("sakura", fail=True), Stub("mouse")
+    pool = make_pool([a, b], [1.0, 0.4], failure_threshold=2, open_seconds=0.0,
+                     half_open_successes=2)
+    sa = pool.states[0]
+    pool.infer(b"x", deadline())
+    pool.infer(b"x", deadline())
+    assert sa.state == OPEN
+    sa.ewma_ms = 60.0                     # pretend it was slow before the outage
+    for _ in range(10):
+        assert pool.infer(b"x", deadline()).backend == "mouse"
+    pool.states[1].ewma_ms = 5.0
+    a.fail = False
+    pool.probe_once(sa)
+    pool.probe_once(sa)
+    assert sa.state == CLOSED and sa.err_rate == 0.0 and sa.ewma_ms is None
+    assert pool.infer(b"x", deadline()).backend == "sakura"

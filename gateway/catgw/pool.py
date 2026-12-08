@@ -2,10 +2,16 @@
 probes and the CPU fallback, all inside one deadline.
 
 Routing cost (lower wins) for each healthy backend:
-    ewma_latency_ms * (1 + inflight) * (1 + 5 * error_rate) / weight
+    max(ewma_latency_ms, LATENCY_FLOOR_MS) * (1 + inflight) * (1 + 5 * error_rate) / weight
 so a faster, idle, reliable, higher-weight phone is preferred, and load
-spreads when one is busy.  mouse-mi-14 gets a lower static weight because
-mobile-mcp also uses it (Owner decision 2026-12-08).
+spreads when one is busy.  Latency below the floor is treated as equal:
+single-digit-ms differences are noise next to the 180 ms budget, and without
+the floor a backend measured at ~0 ms (loopback, or a coarse clock) would win
+regardless of weight.  A backend with no measurement yet - new, or just
+closed again after an outage (its old latency is forgotten) - counts as the
+floor, i.e. optimistic, so the preferred phone takes traffic back at once.
+mouse-mi-14 gets a lower static weight because mobile-mcp also uses it
+(Owner decision 2026-12-08).
 
 Breaker per backend:
     closed --(failure_threshold consecutive failures, requests or probes)--> open
@@ -33,6 +39,7 @@ log = logging.getLogger("catgw.pool")
 
 CLOSED, HALF_OPEN, OPEN = "closed", "half_open", "open"
 _STATE_VALUE = {CLOSED: 0, HALF_OPEN: 1, OPEN: 2}
+LATENCY_FLOOR_MS = 10.0
 
 
 class Backend(Protocol):
@@ -69,7 +76,7 @@ class BackendState:
         self.last_probe = 0.0
 
     def cost(self) -> float:
-        base = self.ewma_ms if self.ewma_ms is not None else self.cfg.timeout_ms / 4
+        base = max(self.ewma_ms if self.ewma_ms is not None else 0.0, LATENCY_FLOOR_MS)
         return base * (1 + self.inflight) * (1 + 5 * self.err_rate) / max(self.cfg.weight, 1e-3)
 
     def snapshot(self) -> dict[str, Any]:
@@ -136,7 +143,7 @@ class Pool:
             attempts += 1
             timeout_s = min(s.cfg.timeout_ms, remaining_ms - 2) / 1000
             self.metrics.backend_inflight.labels(s.name).set(s.inflight)
-            t0 = time.monotonic()
+            t0 = time.perf_counter()
             try:
                 det = s.backend.infer(payload, timeout_s)
             except Exception as exc:  # noqa: BLE001 - any failure fails over
@@ -145,7 +152,7 @@ class Pool:
                 self._failure(s, err, source="request")
                 continue
             else:
-                self._success(s, (time.monotonic() - t0) * 1000)
+                self._success(s, (time.perf_counter() - t0) * 1000)
                 self._served(s.name, errors)
                 return Result(det, s.name, attempts, errors)
             finally:
@@ -255,6 +262,7 @@ class Pool:
                 s.state = CLOSED
                 s.consecutive_failures = 0
                 s.err_rate = 0.0
+                s.ewma_ms = None  # forget pre-outage latency; see module docstring
         if change:
             self._changed(s, change[0], change[1], "health probe ok")
 
