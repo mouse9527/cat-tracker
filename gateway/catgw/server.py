@@ -58,6 +58,9 @@ class Gateway:
         self._seq = 0
         self.heartbeat = time.monotonic()
         self.last_frigate_request = 0.0      # wall clock, 0 = never
+        self.ready_at = 0.0                  # wall clock when the ZMQ endpoint was bound
+        self.monitor_interval_s = 5.0
+        self._silent_alerted = False
         self.frigate_handshakes = 0
         self.bound = threading.Event()
         self._httpd: ThreadingHTTPServer | None = None
@@ -111,6 +114,7 @@ class Gateway:
         replies = self.ctx.socket(zmq.PULL)
         replies.setsockopt(zmq.LINGER, 0)
         replies.bind(REPLY_ENDPOINT)
+        self.ready_at = time.time()
         self.bound.set()
         poller = zmq.Poller()
         poller.register(front, zmq.POLLIN)
@@ -211,27 +215,44 @@ class Gateway:
                 self.alerter.reset(f"backend-down:{name}")
             self.alerter.reset("all-phones-down")
 
+    def check_frigate_silence(self, now: float | None = None) -> None:
+        """Alert when no inference request arrived for frigate_silence_s.
+
+        The clock starts when the gateway is ready, not at the first request:
+        a Frigate pointed at the wrong endpoint, or one that only completes the
+        model handshake, never sends an inference request and must alert too.
+        """
+        if not self.ready_at:
+            return
+        now = time.time() if now is None else now
+        limit = self.cfg.alerts.frigate_silence_s
+        last = self.last_frigate_request
+        age = now - (last or self.ready_at)
+        if age >= limit and not self._silent_alerted:
+            if last:
+                body = f"last detection request {age:.0f}s ago; check Frigate and cameras"
+            else:
+                body = (f"no detection request since the gateway started {age:.0f}s ago "
+                        f"(model handshakes: {self.frigate_handshakes}); check Frigate's "
+                        f"zmq endpoint and cameras")
+            self._silent_alerted = self.alerter.notify(
+                "frigate-silent", "cat-tracker: no requests from Frigate", body)
+        elif age < limit and self._silent_alerted:
+            self._silent_alerted = False
+            self.alerter.reset("frigate-silent")
+            self.alerter.notify("frigate-resumed", "cat-tracker: Frigate requests resumed",
+                                "detection requests are arriving again", force=True)
+
     def _monitor_loop(self) -> None:
         a = self.cfg.alerts
-        silent_alerted = False
-        while not self._stop.wait(5):
+        while not self._stop.wait(self.monitor_interval_s):
             now = time.monotonic()
             for name, since in list(self._open_since.items()):
                 if now - since >= a.backend_down_s:
                     self.alerter.notify(f"backend-down:{name}", f"cat-tracker: {name} down",
                                         f"backend open for {now - since:.0f}s; "
                                         f"other backends serving")
-            if self.last_frigate_request:
-                age = time.time() - self.last_frigate_request
-                if age >= a.frigate_silence_s and not silent_alerted:
-                    silent_alerted = self.alerter.notify(
-                        "frigate-silent", "cat-tracker: no requests from Frigate",
-                        f"last detection request {age:.0f}s ago; check Frigate and cameras")
-                elif age < a.frigate_silence_s and silent_alerted:
-                    silent_alerted = False
-                    self.alerter.reset("frigate-silent")
-                    self.alerter.notify("frigate-resumed", "cat-tracker: Frigate requests resumed",
-                                        "detection requests are arriving again", force=True)
+            self.check_frigate_silence()
 
     def status(self) -> dict:
         last = self.last_frigate_request
@@ -240,6 +261,7 @@ class Gateway:
             "budget_ms": self.cfg.budget_ms,
             "serving": self.pool.last_served,
             "last_frigate_request_age_s": None if not last else round(time.time() - last, 1),
+            "ready_age_s": None if not self.ready_at else round(time.time() - self.ready_at, 1),
             "frigate_handshakes": self.frigate_handshakes,
             "backends": self.pool.snapshot(),
             "cpu_fallback": self.pool.cpu is not None,

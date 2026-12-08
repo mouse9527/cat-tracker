@@ -10,7 +10,16 @@ re-handshake - exactly what Frigate does (and what costs it detections).
 Exit status 0 only if there were no timeouts, no protocol errors and (with
 --expect-class) every reply contained that class.
 
-  python tools/frigate_sim.py --endpoint tcp://127.0.0.1:5555 -n 1000 --expect-class 15
+Input: random pixels by default (protocol checks only - a real model finds
+nothing in noise, so do not combine that with --expect-class).  For on-device
+acceptance pass a frame known to contain a cat with --image: with
+--expect-class 15 every reply that is empty or lacks the cat counts as a
+failure, which separates "the healthy phone took over" from "the gateway
+answered with empty detections".  Frames are read locally and only sent to
+the given endpoint (home camera frames must not leave the home network).
+
+  python tools/frigate_sim.py --endpoint tcp://127.0.0.1:5555 -n 1000
+  python tools/frigate_sim.py --endpoint tcp://gw:5555 -n 1000 --image cat.jpg --expect-class 15
 """
 from __future__ import annotations
 
@@ -142,9 +151,55 @@ def validate(frames: list[bytes]) -> np.ndarray:
     return det
 
 
-def make_tensor(width: int, height: int, dtype: str, layout: str, seed: int = 0) -> np.ndarray:
-    rng = np.random.default_rng(seed)
-    img = rng.integers(0, 256, size=(height, width, 3), dtype=np.uint8)
+def letterbox(img: np.ndarray, width: int, height: int, pad: int = 114) -> np.ndarray:
+    """Fit an HxWx3 uint8 image into width x height keeping aspect ratio
+    (nearest-neighbour), padding with grey 114 like the model's calibration."""
+    h, w = img.shape[:2]
+    if (h, w) == (height, width):
+        return img
+    scale = min(width / w, height / h)
+    nw, nh = max(1, round(w * scale)), max(1, round(h * scale))
+    ys = np.minimum((np.arange(nh) / scale).astype(int), h - 1)
+    xs = np.minimum((np.arange(nw) / scale).astype(int), w - 1)
+    out = np.full((height, width, 3), pad, np.uint8)
+    top, left = (height - nh) // 2, (width - nw) // 2
+    out[top:top + nh, left:left + nw] = img[ys][:, xs]
+    return out
+
+
+def load_image(path: str, width: int, height: int) -> np.ndarray:
+    """RGB uint8 HxWx3 from .npy (HxWx3 or 1xHxWx3), raw .rgb (exactly
+    height*width*3 bytes) or any image file Pillow can read."""
+    if path.endswith(".npy"):
+        img = np.load(path, allow_pickle=False)
+        while img.ndim > 3 and img.shape[0] == 1:
+            img = img[0]
+    elif path.endswith((".rgb", ".raw")):
+        data = np.fromfile(path, dtype=np.uint8)
+        if data.size != width * height * 3:
+            raise ValueError(f"{path}: raw RGB must be {width}x{height}x3 = "
+                             f"{width * height * 3} bytes, got {data.size}")
+        img = data.reshape(height, width, 3)
+    else:
+        try:
+            from PIL import Image
+        except ImportError as exc:
+            raise SystemExit("reading JPEG/PNG needs Pillow (pip install pillow), "
+                             "or pass .npy / .rgb") from exc
+        with Image.open(path) as im:
+            img = np.asarray(im.convert("RGB"))
+    if img.dtype != np.uint8 or img.ndim != 3 or img.shape[2] != 3:
+        raise ValueError(f"{path}: expected uint8 HxWx3 RGB, got {img.dtype} {img.shape}")
+    return letterbox(img, width, height)
+
+
+def make_tensor(width: int, height: int, dtype: str, layout: str, seed: int = 0,
+                image: str | None = None) -> np.ndarray:
+    if image:
+        img = load_image(image, width, height)
+    else:
+        rng = np.random.default_rng(seed)
+        img = rng.integers(0, 256, size=(height, width, 3), dtype=np.uint8)
     t = img if layout == "nhwc" else np.transpose(img, (2, 0, 1))
     t = t[None]
     if dtype == "float32":
@@ -155,13 +210,14 @@ def make_tensor(width: int, height: int, dtype: str, layout: str, seed: int = 0)
 def run_sim(endpoint: str, n: int | None = 1000, duration_s: float | None = None,
             width: int = 640, height: int = 640, dtype: str = "uint8", layout: str = "nhwc",
             timeout_ms: int = 200, interval_ms: float = 0, expect_class: int | None = None,
-            model_name: str = "yolov8n.onnx", on_result=None) -> SimStats:
+            model_name: str = "yolov8n.onnx", on_result=None,
+            image: str | None = None) -> SimStats:
     st = SimStats()
     client = FrigateLikeClient(endpoint, model_name, timeout_ms)
     st.handshakes += 1
     if not client.handshake():
         st.handshake_failures += 1
-    tensor = make_tensor(width, height, dtype, layout)
+    tensor = make_tensor(width, height, dtype, layout, image=image)
     header = json.dumps({"shape": list(tensor.shape), "dtype": tensor.dtype.name,
                          "model_type": "yologeneric"}).encode()
     payload = tensor.tobytes(order="C")
@@ -230,13 +286,16 @@ def main() -> int:
     ap.add_argument("--layout", choices=["nhwc", "nchw"], default="nhwc")
     ap.add_argument("--timeout-ms", type=int, default=200, help="Frigate request_timeout_ms")
     ap.add_argument("--interval-ms", type=float, default=0, help="e.g. 200 for 5 fps")
-    ap.add_argument("--expect-class", type=int, help="require this class id in every reply")
+    ap.add_argument("--expect-class", type=int, help="require this class id in every reply "
+                    "(use with --image of a frame that contains it)")
+    ap.add_argument("--image", help="known frame: .npy, raw .rgb, or JPEG/PNG (needs Pillow); "
+                    "letterboxed to width x height")
     ap.add_argument("--json", help="write the summary here")
     args = ap.parse_args()
 
     st = run_sim(args.endpoint, None if args.duration_s else args.requests, args.duration_s,
                  args.width, args.height, args.dtype, args.layout, args.timeout_ms,
-                 args.interval_ms, args.expect_class)
+                 args.interval_ms, args.expect_class, image=args.image)
     summary = st.summary()
     summary["passed"] = st.passed(args.expect_class)
     print(json.dumps(summary, indent=2))

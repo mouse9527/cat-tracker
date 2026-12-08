@@ -12,6 +12,7 @@
 #include <pthread.h>
 #include <sched.h>
 #include <signal.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -84,6 +85,7 @@ void Usage() {
           "  --log PATH --log-max-mb N --log-level error|warn|info|debug\n"
           "  --pidfile PATH --daemon\n"
           "  --token T               require header X-Cat-Npu-Token: T\n"
+          "                          (default: $CAT_NPU_TOKEN, keeps it out of ps)\n"
           "  --cpus 0,1,2,3          pin the process to these CPUs\n",
           CAT_NPU_VERSION);
 }
@@ -142,6 +144,10 @@ bool ParseArgs(int argc, char** argv, Args* a) {
       return false;
     }
   }
+  if (a->token.empty()) {
+    const char* t = getenv("CAT_NPU_TOKEN");
+    if (t) a->token = t;
+  }
   if (!a->fake && a->model.empty()) {
     fprintf(stderr, "--model is required (or --fake)\n");
     return false;
@@ -171,6 +177,29 @@ void Daemonize() {
     dup2(fd, 2);
     if (fd > 2) close(fd);
   }
+}
+
+// The pidfile is written only once this instance owns the port and the
+// engine works, and removed only if it still holds our pid: a second instance
+// that fails to start must never clobber or delete the running one's pidfile.
+void WritePidfile(const std::string& path) {
+  if (path.empty()) return;
+  std::string tmp = path + ".tmp";
+  FILE* f = fopen(tmp.c_str(), "w");
+  if (!f || fprintf(f, "%d\n", (int)getpid()) < 0 || fclose(f) != 0 ||
+      rename(tmp.c_str(), path.c_str()) != 0) {
+    LOGW("cannot write pidfile %s", path.c_str());
+  }
+}
+
+void RemoveOwnPidfile(const std::string& path) {
+  if (path.empty()) return;
+  FILE* f = fopen(path.c_str(), "r");
+  if (!f) return;
+  int pid = 0;
+  int n = fscanf(f, "%d", &pid);
+  fclose(f);
+  if (n == 1 && pid == (int)getpid()) unlink(path.c_str());
 }
 
 double NowMs() {
@@ -295,16 +324,6 @@ int main(int argc, char** argv) {
       LOGW("sched_setaffinity failed: %s", strerror(errno));
   }
 
-  if (!args.pidfile.empty()) {
-    FILE* f = fopen(args.pidfile.c_str(), "w");
-    if (f) {
-      fprintf(f, "%d\n", (int)getpid());
-      fclose(f);
-    } else {
-      LOGW("cannot write pidfile %s", args.pidfile.c_str());
-    }
-  }
-
   // Block termination signals in every thread; a dedicated thread waits for
   // them and stops the server cleanly.
   sigset_t sigs;
@@ -312,6 +331,31 @@ int main(int argc, char** argv) {
   sigaddset(&sigs, SIGTERM);
   sigaddset(&sigs, SIGINT);
   pthread_sigmask(SIG_BLOCK, &sigs, nullptr);
+
+  // Claim the port before touching the NPU: if another instance is still
+  // running (e.g. an old binary after an upgrade) we exit here without
+  // loading a second context or touching its pidfile.
+  httplib::Server server;
+  const int nthreads = args.threads;
+  server.new_task_queue = [nthreads] { return new httplib::ThreadPool(nthreads); };
+  server.set_payload_max_length(32u << 20);
+  server.set_keep_alive_max_count(1000000);
+  server.set_keep_alive_timeout(60);
+  server.set_read_timeout(5, 0);
+  server.set_write_timeout(5, 0);
+  server.set_tcp_nodelay(true);
+  // httplib's default sets SO_REUSEPORT on Linux/Android, which would let a
+  // second instance bind the same port and silently share traffic with the
+  // old one.  SO_REUSEADDR only: restart after exit works, double start fails.
+  server.set_socket_options([](socket_t sock) {
+    int opt = 1;
+    setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const void*>(&opt), sizeof(opt));
+  });
+  if (!server.bind_to_port(args.host, args.port)) {
+    LOGE("cannot bind %s:%d (%s) - another instance running?", args.host.c_str(), args.port,
+         strerror(errno));
+    return 4;
+  }
 
   std::unique_ptr<Engine> engine;
   std::string err;
@@ -331,7 +375,6 @@ int main(int argc, char** argv) {
   }
   if (!engine) {
     LOGE("engine init failed: %s", err.c_str());
-    if (!args.pidfile.empty()) unlink(args.pidfile.c_str());
     return 2;
   }
   LOGI("engine ready in %.1f ms: %s", NowMs() - t0, engine->description().c_str());
@@ -347,7 +390,6 @@ int main(int argc, char** argv) {
     double ms;
     if (!svc.InferBlank(&ms, &err)) {
       LOGE("warm-up inference failed: %s", err.c_str());
-      if (!args.pidfile.empty()) unlink(args.pidfile.c_str());
       return 3;
     }
     LOGI("warm-up %d: %.2f ms", i, ms);
@@ -355,16 +397,6 @@ int main(int argc, char** argv) {
 
   SysInfo sysinfo(args.sysinfo_interval_s);
   sysinfo.Start();
-
-  httplib::Server server;
-  const int nthreads = args.threads;
-  server.new_task_queue = [nthreads] { return new httplib::ThreadPool(nthreads); };
-  server.set_payload_max_length(32u << 20);
-  server.set_keep_alive_max_count(1000000);
-  server.set_keep_alive_timeout(60);
-  server.set_read_timeout(5, 0);
-  server.set_write_timeout(5, 0);
-  server.set_tcp_nodelay(true);
 
   auto authorized = [&](const httplib::Request& req, httplib::Response& res) {
     if (args.token.empty() || req.get_header_value("X-Cat-Npu-Token") == args.token) return true;
@@ -479,11 +511,12 @@ int main(int argc, char** argv) {
   });
   sig_thread.detach();
 
+  WritePidfile(args.pidfile);
   LOGI("listening on %s:%d", args.host.c_str(), args.port);
-  bool ok = server.listen(args.host, args.port);
+  bool ok = server.listen_after_bind();
   if (!ok) LOGE("listen on %s:%d failed: %s", args.host.c_str(), args.port, strerror(errno));
   sysinfo.Stop();
-  if (!args.pidfile.empty()) unlink(args.pidfile.c_str());
+  RemoveOwnPidfile(args.pidfile);
   LOGI("exited");
   return ok ? 0 : 4;
 }

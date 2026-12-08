@@ -34,7 +34,8 @@ inputs are converted on the CPU (slower – export NHWC uint8).
 --host 0.0.0.0 --port 18080 --threads 4
 --score-threshold 0.4 --iou 0.4 --classes 0,15
 --log PATH --log-max-mb 5 --log-level info --pidfile PATH --daemon
---token T          (require header X-Cat-Npu-Token)
+--token T          (require header X-Cat-Npu-Token; or env CAT_NPU_TOKEN,
+                    which keeps it out of `ps` - the supervisor uses the env)
 --cpus 0,1,2,3     (pin to little cores)
 --fake [--fake-latency-ms N]   synthetic engine for CI, no QNN needed
 ```
@@ -79,8 +80,18 @@ cd DIR && LD_LIBRARY_PATH=DIR ADSP_LIBRARY_PATH='DIR;/vendor/lib/rfsa/adsp;/vend
   > DIR/nohup.out 2>&1 < /dev/null &
 ```
 
+Start-up order: bind the port first (exit 4 if it is taken - another
+instance is running; `SO_REUSEADDR` only, never `SO_REUSEPORT`), then load
+the model and warm up, and only then write `server.pid` (atomically).  On
+exit the pidfile is removed only if it still holds our own pid, so a
+failed second start never clobbers or deletes the running instance's.
+
 `stop` signals only the pid in `server.pid`, and only if
-`/proc/<pid>/exe` is our binary.
+`/proc/<pid>/exe` is our binary - also as `<binary> (deleted)`, which is
+what the kernel reports after `deploy` replaced the file under a running
+instance.  `status` shows that as `outdated_binary: true`; `deploy` never
+restarts by itself, run `restart` to switch to the new binary.  The
+supervisor refuses any `remote_dir` outside `/data/local/tmp/cat-npu`.
 
 ## Not verified yet
 

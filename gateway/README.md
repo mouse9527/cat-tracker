@@ -70,23 +70,42 @@ drives the phones through `kubectl -n ai exec -i deploy/phone-<name> -- adb -s <
 60 s) it redeploys missing files (if `bundle_dir` is set), restarts the
 service and sends a Bark alert.  If adb itself fails (phone rebooting /
 locked / off Wi-Fi) it only alerts.  Files only under
-`/data/local/tmp/cat-npu/`; only our own pid is ever signalled.
+`/data/local/tmp/cat-npu/` (other `remote_dir` values are rejected); only
+our own pid is ever signalled.  After `deploy` over a running instance,
+`status` reports `outdated_binary: true` until `restart`.  With `token:`
+(or env `CAT_NPU_TOKEN`) the service is started with the token and the
+health checks send it.
 
 ## Tests (CI)
 
 `python -m pytest` in `gateway/` (runs in `.github/workflows/detector.yml`):
 
-* `tests/test_protocol.py`, `tests/test_pool.py`, `tests/test_supervisor.py` – unit.
+* `tests/test_protocol.py`, `tests/test_pool.py`, `tests/test_supervisor.py`,
+  `tests/test_alerts.py`, `tests/test_frigate_sim.py` – unit.
 * `tests/test_e2e.py` – Frigate-like client (`tools/frigate_sim.py`) → gateway
   → fake phones: 1000 requests with no error; a phone killed (connection
   refused) or black-holed (hangs) mid-run with **zero Frigate timeouts** and
-  switch-back ≤ 15 s; budget enforcement; and the real C++ server
-  (`--fake` engine) behind the gateway for 1000 requests.
+  switch-back ≤ 15 s; budget enforcement; a known frame (`--image`) told
+  apart from empty replies; and the real C++ server (`--fake` engine)
+  behind the gateway for 1000 requests.
 * CI step "Protocol script": `tools/frigate_sim.py -n 1000 --expect-class 15`
   against `python -m catgw` + the C++ server; report uploaded as
   `conformance-report`.
 
 `tools/frigate_sim.py` is also the tool for the on-device runs below.
+Without `--image` it sends random pixels: fine for protocol checks, but a
+real model finds nothing in noise, so never combine random input with
+`--expect-class`.
+
+**Known frame.**  On-device runs that judge detections use `--image
+cat.jpg` (or `.npy` / raw `.rgb` at the model size; JPEG/PNG needs
+`pip install pillow`): one camera frame in which the model is known to
+find a cat (class 15).  It is letterboxed to the model size like Frigate's
+input.  The frame is home-camera footage: keep it on the machine running
+the sim or in the private repo / task attachments, never upload it
+anywhere else.  Check it once first – `frigate_sim.py --image cat.jpg -n 20
+--expect-class 15` against a single healthy phone must pass – so later
+failures mean the path, not the frame.
 
 ## On-device acceptance (not yet run – needs the M-666 model)
 
@@ -98,7 +117,8 @@ and after.
    `/healthz` (`infer_ms`, temperatures, `wakefulness`).
 2. Screen off 30 min (charging): run a gateway in a `dev` namespace temp pod
    (or locally against the phone URL) and
-   `frigate_sim.py --duration-s 1800 --interval-ms 200 --json screen-off.json`;
+   `frigate_sim.py --image cat.jpg --expect-class 15 --duration-s 1800
+   --interval-ms 200 --json screen-off.json`;
    pass = process alive, p95 ≤ 2× the first minute's, no gap > 3 s of
    failed replies.  If the process freezes, `dumpsys deviceidle whitelist`
    / `svc power stayon` may be used (record in the task first).
@@ -107,10 +127,16 @@ and after.
 4. Reboot: power-cycle once, time from reboot to `watch` restarting the
    service and the gateway closing the breaker (may need a manual unlock –
    record it).
-5. Failover: both phones as backends, sim running at 5 fps; `supervisor
-   stop --phone sakura` (and separately turn sakura's Wi-Fi off); pass =
-   `timeouts: 0`, then `start` and check `/status` → `serving: sakura` within
+5. Failover: both phones as backends, sim running at 5 fps **with the
+   known frame**: `frigate_sim.py --image cat.jpg --expect-class 15
+   --interval-ms 200 --duration-s 120`; `supervisor stop --phone sakura`
+   (and separately turn sakura's Wi-Fi off); pass = `timeouts: 0` **and
+   `missing_class: 0`** – an empty reply (the gateway's budget or
+   all-down fallback) counts as a failure, so passing proves mouse actually
+   answered – then `start` and check `/status` → `serving: sakura` within
    15 s.
 6. End-to-end p95 ≤ 60 ms on the phone path (`frigate_sim` `p95_ms`).
-7. 1000-request protocol run with `--expect-class` against a frame with a cat.
+7. 1000-request protocol run: `frigate_sim.py --image cat.jpg
+   --expect-class 15 -n 1000`; pass = `passed: true` (no timeout, no
+   protocol error, no reply without the cat).
 8. Throughout: `ai/phone-*` restarts unchanged, mobile-mcp logs clean.
