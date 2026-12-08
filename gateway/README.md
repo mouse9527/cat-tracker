@@ -52,6 +52,31 @@ model:
   labelmap_path: /labelmap/coco-80.txt      # class ids are COCO-80 (cat = 15)
 ```
 
+### Start order and recovery (read before deploying Frigate)
+
+Frigate's zmq detector does the model handshake when its detector process
+starts, and again only inside a request that timed out or failed (checked
+against Frigate v0.17.0 / v0.18.4 `zmq_ipc.py`).  If that **first**
+handshake fails, `_model_ready` stays false: every frame returns zero
+detections, no request is sent, so it never retries – even after the
+gateway is back.  Therefore:
+
+1. **Start the gateway first** and wait for `GET :9100/readyz` = 200, then
+   start (or restart) Frigate.  In k8s: gateway Deployment ready before the
+   Frigate rollout; do not restart them together.
+2. **If Frigate (or its detector) started while the gateway was not
+   reachable** – wrong order, gateway crash-looping, node drain – the
+   gateway's `/status` shows `frigate_handshakes: 0` and
+   `last_frigate_request_age_s: null`, and after `frigate_silence_s` (60 s)
+   Bark sends "no requests from Frigate" with this hint.  Fix: once
+   `/readyz` is 200, **restart Frigate**, e.g.
+   `kubectl -n <frigate-namespace> rollout restart deploy/frigate`, then
+   check that `frigate_handshakes` ≥ 1 and requests arrive.
+3. A Frigate that had already completed the handshake recovers on its own
+   after a gateway outage: its next timed-out request re-creates the socket
+   and handshakes again (no restart needed).  If the silence alert still
+   fires after the gateway is back, treat it as case 2.
+
 ## Run
 
 ```
@@ -68,8 +93,13 @@ Container: `gateway/Dockerfile` (same image runs the supervisor:
 drives the phones through `kubectl -n ai exec -i deploy/phone-<name> -- adb -s <serial> …`.
 `watch` polls `/healthz` every 10 s; after 3 failures (and at most once per
 60 s) it redeploys missing files (if `bundle_dir` is set), restarts the
-service and sends a Bark alert.  If adb itself fails (phone rebooting /
-locked / off Wi-Fi) it only alerts.  Files only under
+service and sends a Bark alert.  "Missing" covers everything the service
+needs to start: the binary, the model and the runtime libraries
+`libQnnHtp.so`, `libQnnSystem.so`, `libQnnHtpV75Stub.so`,
+`libQnnHtpV75Skel.so`.  If adb itself fails (phone rebooting / locked /
+off Wi-Fi), or `bundle_dir` can not provide a missing file (e.g. the model
+is not there yet), it alerts and goes on watching the other phones; one
+phone's failure never stops `watch`.  Files only under
 `/data/local/tmp/cat-npu/` (other `remote_dir` values are rejected); only
 our own pid is ever signalled.  After `deploy` over a running instance,
 `status` reports `outdated_binary: true` until `restart`.  `server_args`

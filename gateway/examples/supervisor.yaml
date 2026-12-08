@@ -12,7 +12,8 @@ model_file: yolov8n_w8a8_v75.bin
 server_args: [--perf, high, --threads, "4"]
 token: ""                      # or env CAT_NPU_TOKEN; passed to the server via env and
                                # sent as X-Cat-Npu-Token by the supervisor's health checks
-bundle_dir: ""                 # set to the unpacked Actions bundle (+ model) to allow redeploy
+bundle_dir: ""                 # unpacked Actions bundle (+ model_file) to allow redeploy;
+                               # an incomplete bundle only alerts, watch keeps running
 watch:
   interval_s: 10
   failures_before_restart: 3

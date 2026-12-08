@@ -23,6 +23,24 @@ def cfg(**kw):
     return sv.SupervisorConfig(**base)
 
 
+def make_bundle(d, binary=b"bin-v1", skip=(), model=b"model"):
+    """An Actions-style bundle directory; returns the model path (or None)."""
+    d.mkdir(parents=True, exist_ok=True)
+    for name, data in [(sv.BINARY, binary)] + [(n, n.encode()) for n in sv.RUNTIME_LIBS]:
+        if name not in skip:
+            (d / name).write_bytes(data)
+    if model is None:
+        return None
+    (d / "model.bin").write_bytes(model)
+    return str(d / "model.bin")
+
+
+def put_all(remote, skip=()):
+    for n in [sv.BINARY, "model.bin", *sv.RUNTIME_LIBS]:
+        if n not in skip:
+            remote.files[f"/data/local/tmp/cat-npu/{n}"] = n.encode()
+
+
 class FakeRemote:
     """Just enough of the phone's shell to exercise the supervisor's commands.
 
@@ -77,8 +95,10 @@ class FakeRemote:
             self.started_with.append(script)
             self.pid, self.next_pid, self.exe_deleted = self.next_pid, self.next_pid + 1, False
             return f"{sv.LAUNCH_MARKER} {self.pid}\n"
-        if script.endswith("echo yes || echo no"):
-            return "yes\n"
+        if "|| echo missing" in script:
+            return "".join(f"missing {name}\n" for path, name in
+                           re.findall(r"\[ -s (\S+) \] \|\| echo missing (\S+)", script)
+                           if path not in self.files)
         if self.pid and script.startswith(f"pid={self.pid};"):
             if not self.exe_deleted or f"{EXE} (deleted)" in script:
                 self.pid = None
@@ -156,19 +176,45 @@ def test_allowed_server_args_and_example_config():
 
 def test_deploy_pushes_only_changed_files(phone, tmp_path):
     p, remote = phone
-    (tmp_path / "cat-npu-server").write_bytes(b"bin-v1")
-    (tmp_path / "libQnnHtp.so").write_bytes(b"lib")
-    model = tmp_path / "yolo.bin"
-    model.write_bytes(b"model")
-    files = sv.bundle_files(p.cfg, str(tmp_path), str(model))
-    assert set(files) == {"cat-npu-server", "libQnnHtp.so", "model.bin", "yolo.bin"}
+    model = make_bundle(tmp_path / "b", model=None)
+    m = tmp_path / "yolo.bin"
+    m.write_bytes(b"model")
+    files = sv.bundle_files(p.cfg, str(tmp_path / "b"), str(m))
+    assert set(files) == {"cat-npu-server", "model.bin", *sv.RUNTIME_LIBS}
+    assert p.missing_files() == ["cat-npu-server", "model.bin", *sv.RUNTIME_LIBS]
     pushed = p.deploy(files)
     assert "cat-npu-server" in pushed and "model.bin" in pushed
+    assert "libQnnHtpV75Skel.so" in pushed
     assert remote.files[EXE] == b"bin-v1"
     assert all(k.startswith("/data/local/tmp/cat-npu/") for k in remote.files)
+    assert p.files_present()
     assert p.deploy(files) == []
-    (tmp_path / "cat-npu-server").write_bytes(b"bin-v2")
+    (tmp_path / "b" / "cat-npu-server").write_bytes(b"bin-v2")
     assert p.deploy(files) == ["cat-npu-server"]
+    assert model is None
+
+
+def test_files_present_requires_v75_runtime(phone):
+    """Review R4 #3: a phone missing only the v75 skel is not complete."""
+    p, remote = phone
+    put_all(remote, skip=("libQnnHtpV75Skel.so",))
+    assert p.missing_files() == ["libQnnHtpV75Skel.so"]
+    assert not p.files_present()
+    put_all(remote)
+    assert p.files_present()
+
+
+@pytest.mark.parametrize("skip,model,what", [
+    (("libQnnHtpV75Skel.so",), b"m", "libQnnHtpV75Skel.so"),
+    ((sv.BINARY,), b"m", sv.BINARY),
+    ((), None, "model"),
+])
+def test_bundle_files_reports_what_is_missing(tmp_path, skip, model, what):
+    make_bundle(tmp_path, skip=skip, model=model)
+    with pytest.raises(sv.BundleError, match=what):
+        sv.bundle_files(cfg(), str(tmp_path), str(tmp_path / "model.bin"))
+    with pytest.raises(sv.BundleError):
+        sv.bundle_files(cfg(), str(tmp_path / "nope"), None)
 
 
 def test_start_is_detached_and_stop_verifies_exe(phone):
@@ -216,6 +262,7 @@ def test_start_fails_fast_when_launch_is_not_confirmed(phone):
 def test_auto_recovery_restarts_via_verified_launch(phone, monkeypatch):
     """Review R3 #1: the watch loop's restart goes through the same launch."""
     p, remote = phone
+    put_all(remote)
     p.cfg.watch.failures_before_restart = 1
     p.cfg.watch.min_restart_gap_s = 0
     health = iter([None])                           # first check fails, then healthy
@@ -234,12 +281,102 @@ def test_auto_recovery_restarts_via_verified_launch(phone, monkeypatch):
     assert ("shell", "-T", "sh") in [a for a, _ in remote.calls]
 
 
+class Done(Exception):
+    pass
+
+
+def two_phones(monkeypatch, bundle_dir=""):
+    """sakura and mouse, each on its own fake phone, both failing health
+    once; returns (phones, remotes, alerts)."""
+    c = cfg(bundle_dir=bundle_dir, phones=[
+        sv.PhoneConfig(name=n, target=f"deploy/phone-{n}", adb_serial=f"{n}-mi-14.lan:5555",
+                       url="http://127.0.0.1:1") for n in ("sakura", "mouse")])
+    c.watch.failures_before_restart = 1
+    c.watch.min_restart_gap_s = 0
+    phones, remotes = [], {}
+    for pc in c.phones:
+        r = FakeRemote()
+        ph = sv.Phone(c, pc)
+        health = iter([None])
+        monkeypatch.setattr(ph, "_adb", r.adb)
+        monkeypatch.setattr(ph, "healthy", lambda timeout_s=2.0, h=health: next(h, {"ok": True}))
+        phones.append(ph)
+        remotes[pc.name] = r
+    alerts = []
+
+    class RecordingAlerter:
+        def __init__(self, *a, **kw):
+            pass
+
+        def notify(self, key, title, body, force=False):
+            alerts.append((key, body))
+            return True
+
+        def reset(self, key):
+            pass
+
+    def sleep(s):
+        if s == c.watch.interval_s:
+            raise Done
+    monkeypatch.setattr(sv, "Alerter", RecordingAlerter)
+    monkeypatch.setattr(sv.time, "sleep", sleep)
+    return c, phones, remotes, alerts
+
+
+@pytest.mark.parametrize("skip,model,what", [
+    ((), None, "model"),                       # M-666 model not in bundle_dir yet
+    ((sv.BINARY,), b"m", sv.BINARY),
+])
+def test_watch_survives_incomplete_bundle_and_keeps_other_phone(monkeypatch, tmp_path,
+                                                                 skip, model, what):
+    """Review R4 #2: sakura needs files but the bundle can not provide them:
+    alert for sakura, and mouse is still restarted in the same pass."""
+    make_bundle(tmp_path, skip=skip, model=model)
+    c, phones, remotes, alerts = two_phones(monkeypatch, str(tmp_path))
+    put_all(remotes["mouse"])                  # mouse only needs a restart
+    with pytest.raises(Done):                  # i.e. the loop went on to sleep
+        sv.watch(c, phones)
+    assert [k for k, _ in alerts] == ["phone-files:sakura", "phone-restart:mouse"]
+    assert what in alerts[0][1]
+    assert remotes["sakura"].started_with == []
+    assert remotes["mouse"].pid == 4242
+
+
+def test_watch_redeploys_missing_skel_then_starts(monkeypatch, tmp_path):
+    """Review R4 #3: only the skel is missing on the phone -> it is pushed
+    from the bundle (no model needed in bundle_dir) and the service started."""
+    make_bundle(tmp_path, model=None)
+    c, phones, remotes, alerts = two_phones(monkeypatch, str(tmp_path))
+    put_all(remotes["sakura"], skip=("libQnnHtpV75Skel.so",))
+    put_all(remotes["mouse"])
+    with pytest.raises(Done):
+        sv.watch(c, phones)
+    assert remotes["sakura"].files["/data/local/tmp/cat-npu/libQnnHtpV75Skel.so"] == \
+        b"libQnnHtpV75Skel.so"
+    assert remotes["sakura"].pid == 4242 and remotes["mouse"].pid == 4242
+    assert [k for k, _ in alerts] == ["phone-restart:sakura", "phone-restart:mouse"]
+
+
+def test_watch_unexpected_error_on_one_phone_does_not_stop_watch(monkeypatch):
+    c, phones, remotes, alerts = two_phones(monkeypatch)
+    for r in remotes.values():
+        put_all(r)
+
+    def boom(*a, **kw):
+        raise RuntimeError("unexpected")
+    monkeypatch.setattr(phones[0], "start", boom)
+    with pytest.raises(Done):
+        sv.watch(c, phones)
+    assert [k for k, _ in alerts] == ["phone-error:sakura", "phone-restart:mouse"]
+    assert remotes["mouse"].pid == 4242
+
+
 def test_upgrade_while_running_then_restart(phone, tmp_path):
     """Review R1 #1: deploy replaces the binary under a running instance; the
     old instance must still be found, reported as outdated and stopped by
     restart, so the new one can bind the port."""
     p, remote = phone
-    (tmp_path / "cat-npu-server").write_bytes(b"bin-v1")
+    make_bundle(tmp_path, model=None)
     p.deploy(sv.bundle_files(p.cfg, str(tmp_path), None))
     assert p.start() == 4242
     (tmp_path / "cat-npu-server").write_bytes(b"bin-v2")

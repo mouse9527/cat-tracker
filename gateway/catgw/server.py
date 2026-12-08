@@ -42,6 +42,17 @@ EMPTY_REPLY = encode_detections(EMPTY_DETECTIONS)
 REPLY_ENDPOINT = "inproc://catgw-replies"
 
 
+# Frigate's zmq detector only (re)handshakes inside a request that timed out
+# or failed.  If its very first handshake fails - Frigate (or its detector
+# process) started while the gateway was not reachable - it returns zero
+# detections for every frame without sending anything, and never recovers by
+# itself.  See gateway/README.md "Start order and recovery".
+FRIGATE_RESTART_HINT = ("If Frigate (or its detector) started while the gateway was down, it "
+                        "stays at zero detections without sending requests: restart Frigate "
+                        "now that the gateway is up. Otherwise check Frigate's zmq endpoint "
+                        "and the cameras.")
+
+
 class Gateway:
     def __init__(self, cfg: Config, pool: Pool | None = None):
         self.cfg = cfg
@@ -230,11 +241,11 @@ class Gateway:
         age = now - (last or self.ready_at)
         if age >= limit and not self._silent_alerted:
             if last:
-                body = f"last detection request {age:.0f}s ago; check Frigate and cameras"
+                body = f"last detection request {age:.0f}s ago. "
             else:
                 body = (f"no detection request since the gateway started {age:.0f}s ago "
-                        f"(model handshakes: {self.frigate_handshakes}); check Frigate's "
-                        f"zmq endpoint and cameras")
+                        f"(model handshakes: {self.frigate_handshakes}). ")
+            body += FRIGATE_RESTART_HINT
             self._silent_alerted = self.alerter.notify(
                 "frigate-silent", "cat-tracker: no requests from Frigate", body)
         elif age < limit and self._silent_alerted:

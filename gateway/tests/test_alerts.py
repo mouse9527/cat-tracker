@@ -25,6 +25,7 @@ def test_silent_before_first_request_alerts():
     gw.check_frigate_silence(now=1060.0)
     assert keys(gw) == ["frigate-silent"]
     assert "since the gateway started" in gw.alerter.sent[-1][2]
+    assert "restart Frigate" in gw.alerter.sent[-1][2]     # review R4 #1: says how to recover
     gw.check_frigate_silence(now=1065.0)          # alert once, not every tick
     assert keys(gw) == ["frigate-silent"]
     gw.last_frigate_request = 1070.0
