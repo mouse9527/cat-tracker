@@ -72,9 +72,12 @@ service and sends a Bark alert.  If adb itself fails (phone rebooting /
 locked / off Wi-Fi) it only alerts.  Files only under
 `/data/local/tmp/cat-npu/` (other `remote_dir` values are rejected); only
 our own pid is ever signalled.  After `deploy` over a running instance,
-`status` reports `outdated_binary: true` until `restart`.  With `token:`
-(or env `CAT_NPU_TOKEN`) the service is started with the token and the
-health checks send it.
+`status` reports `outdated_binary: true` until `restart`.  `server_args`
+only takes tuning options (see `examples/supervisor.yaml`); paths, port,
+pidfile, log and token are the supervisor's.  With `token:` (or env
+`CAT_NPU_TOKEN`) the service gets the token in its environment and the
+health checks send it; the launch script goes over stdin (`adb exec-in
+sh`), so the token is in no kubectl/adb argv, log line or error message.
 
 ## Tests (CI)
 

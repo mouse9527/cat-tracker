@@ -5,7 +5,11 @@ kubectl: [kubectl]
 remote_dir: /data/local/tmp/cat-npu   # must be this directory or below it (authorised path)
 port: 18080
 model_file: yolov8n_w8a8_v75.bin
-server_args: [--perf, high, --threads, "4"]   # --token is not allowed here, see token
+# Only tuning options, as option/value pairs: --graph --perf --threads
+# --score-threshold --iou --classes --log-max-mb --log-level --cpus
+# --sysinfo-interval --host.  Paths, --port, --pidfile, --log, --token,
+# --daemon and --fake are set by the supervisor and rejected here.
+server_args: [--perf, high, --threads, "4"]
 token: ""                      # or env CAT_NPU_TOKEN; passed to the server via env and
                                # sent as X-Cat-Npu-Token by the supervisor's health checks
 bundle_dir: ""                 # set to the unpacked Actions bundle (+ model) to allow redeploy

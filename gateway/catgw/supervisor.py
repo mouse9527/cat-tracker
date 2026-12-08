@@ -38,6 +38,14 @@ BINARY = "cat-npu-server"
 SAFE_NAME = re.compile(r"^[A-Za-z0-9._-]+$")
 # The only phone directory the Owner authorised (M-664 decision 4).
 AUTHORIZED_DIR = "/data/local/tmp/cat-npu"
+# Options `server_args` may set, each followed by exactly one value.  Paths
+# (--model, --log, --pidfile, --backend-lib, --system-lib), --port, --token,
+# --daemon and --fake are owned by the supervisor: overriding them would write
+# outside the authorised directory or lose track of the process.
+SERVER_ARGS_ALLOWED = frozenset({
+    "--graph", "--perf", "--threads", "--score-threshold", "--iou", "--classes",
+    "--log-max-mb", "--log-level", "--cpus", "--sysinfo-interval", "--host",
+})
 
 
 @dataclass
@@ -94,9 +102,22 @@ def validate(cfg: SupervisorConfig) -> None:
     cfg.remote_dir = d
     if not SAFE_NAME.match(cfg.model_file):
         raise ValueError("model_file must be a plain file name")
-    if "--token" in cfg.server_args:
-        raise ValueError("set the token with `token:` / CAT_NPU_TOKEN, not in server_args, "
-                         "so health checks use it too")
+    validate_server_args(cfg.server_args)
+
+
+def validate_server_args(args: list[str]) -> None:
+    if len(args) % 2:
+        raise ValueError(f"server_args must be option/value pairs, got {args!r}")
+    for opt, value in zip(args[::2], args[1::2]):
+        if opt == "--token":
+            raise ValueError("set the token with `token:` / CAT_NPU_TOKEN, not in server_args, "
+                             "so health checks use it too and it stays out of argv")
+        if opt not in SERVER_ARGS_ALLOWED:
+            raise ValueError(f"server_args may not set {opt!r} (allowed: "
+                             f"{', '.join(sorted(SERVER_ARGS_ALLOWED))}); paths, port, "
+                             f"pidfile and log are managed by the supervisor")
+        if str(value).startswith("-"):
+            raise ValueError(f"missing value for {opt!r} in server_args")
 
 
 class AdbError(RuntimeError):
@@ -116,16 +137,27 @@ class Phone:
     def _adb(self, *adb_args: str, stdin: bytes | None = None, timeout: float | None = None) -> str:
         cmd = [*self.cfg.kubectl, "-n", self.pc.namespace, "exec", "-i", self.pc.target, "--",
                "adb", "-s", self.pc.adb_serial, *adb_args]
-        log.info("[%s] adb %s", self.pc.name, " ".join(adb_args)[:300])
+        log.info("[%s] adb %s", self.pc.name, self._redact(" ".join(adb_args))[:300])
         try:
             p = subprocess.run(cmd, input=stdin, capture_output=True,
                                timeout=timeout or self.cfg.command_timeout_s)
         except subprocess.TimeoutExpired as exc:
-            raise AdbError(f"adb command timed out: {adb_args[:2]}") from exc
+            raise AdbError(self._redact(f"adb command timed out: {adb_args[:2]}")) from None
         out = p.stdout.decode("utf-8", "replace")
         if p.returncode != 0:
-            raise AdbError(f"adb failed rc={p.returncode}: {p.stderr.decode('utf-8', 'replace')[-500:]}")
+            err = p.stderr.decode("utf-8", "replace")[-500:]
+            raise AdbError(self._redact(f"adb failed rc={p.returncode}: {err}"))
         return out
+
+    def _redact(self, text: str) -> str:
+        """Defence in depth: the token is never put in argv, but make sure it
+        can not reach a log line or an exception either."""
+        return text.replace(self.cfg.token, "***") if self.cfg.token else text
+
+    def shell_stdin(self, script: str, timeout: float | None = None) -> str:
+        """Run a script fed through stdin (`adb exec-in sh`), so its text -
+        e.g. the token - is neither in the kubectl/adb argv nor logged."""
+        return self._adb("exec-in", "sh", stdin=script.encode("utf-8"), timeout=timeout)
 
     def shell(self, script: str, timeout: float | None = None) -> str:
         return self._adb("shell", script, timeout=timeout)
@@ -232,10 +264,13 @@ class Phone:
         cmd = " ".join(shlex.quote(a) for a in args)
         # setsid + nohup + redirected stdio: detached from the adb session, so
         # `adb disconnect` or the pod's adb server going away does not kill it.
+        # The token goes to the server's environment (not its argv, so not in
+        # `ps`), and the launch script travels over stdin (not in the
+        # kubectl/adb argv, not in our logs).
         token_env = f"CAT_NPU_TOKEN={shlex.quote(self.cfg.token)} " if self.cfg.token else ""
         script = (f"cd {d} && {token_env}LD_LIBRARY_PATH={d} ADSP_LIBRARY_PATH={adsp} "
-                  f"setsid nohup {cmd} > {shlex.quote(self.path('nohup.out'))} 2>&1 < /dev/null &")
-        self.shell(script)
+                  f"setsid nohup {cmd} > {shlex.quote(self.path('nohup.out'))} 2>&1 < /dev/null &\n")
+        self.shell_stdin(script)
         for _ in range(40):  # model load + warm-up take well under 10 s
             time.sleep(0.5)
             pid = self.process()
@@ -244,7 +279,7 @@ class Phone:
                 return pid
         tail = self.shell(f"tail -n 20 {shlex.quote(self.path('server.log'))} 2>/dev/null; "
                           f"tail -n 5 {shlex.quote(self.path('nohup.out'))} 2>/dev/null; true")
-        raise AdbError(f"service did not become healthy; log tail:\n{tail}")
+        raise AdbError(self._redact(f"service did not become healthy; log tail:\n{tail}"))
 
     def stop(self) -> bool:
         pid = self.process()
