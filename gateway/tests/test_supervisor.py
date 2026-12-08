@@ -1,7 +1,10 @@
 import hashlib
 import json
+import logging
+import os
 import re
 import shlex
+import subprocess
 
 import pytest
 
@@ -37,11 +40,14 @@ class FakeRemote:
 
     def adb(self, *args, stdin=None, timeout=None):
         self.calls.append((args, stdin is not None))
-        if args[0] == "exec-in":
+        if args[0] == "exec-in" and args[1] == "sh":
+            script = stdin.decode()                   # launch script fed via stdin
+        elif args[0] == "exec-in":
             path = re.match(r"cat > (\S+)", args[1]).group(1)
             self.files[shlex.split(path)[0]] = stdin
             return ""
-        script = args[1]
+        else:
+            script = args[1]
         if script.startswith("mkdir -p"):
             return "".join(f"{hashlib.sha256(v).hexdigest()}  {k.rsplit('/', 1)[1]}\n"
                            for k, v in self.files.items())
@@ -109,6 +115,34 @@ def test_remote_dir_accepted(tmp_path, remote_dir):
 def test_token_not_allowed_in_server_args():
     with pytest.raises(ValueError):
         sv.validate(cfg(server_args=["--token", "x"]))
+
+
+@pytest.mark.parametrize("args", [
+    ["--pidfile", "/data/local/tmp/server.pid"],   # review R2 #1: outside the authorised dir
+    ["--log", "/sdcard/server.log"],
+    ["--model", "/data/local/tmp/other.bin"],
+    ["--backend-lib", "/data/local/tmp/libQnnHtp.so"],
+    ["--system-lib", "/data/local/tmp/libQnnSystem.so"],
+    ["--port", "1"],
+    ["--perf", "high", "--daemon"],
+    ["--fake", "1"],
+    ["--threads"],
+    ["--perf", "--pidfile"],
+    ["--unknown", "x"],
+])
+def test_server_args_may_not_override_managed_options(args):
+    with pytest.raises(ValueError):
+        sv.validate(cfg(server_args=args))
+    with pytest.raises(ValueError):
+        sv.Phone(cfg(server_args=args), cfg().phones[0])
+
+
+def test_allowed_server_args_and_example_config():
+    sv.validate(cfg(server_args=["--perf", "high", "--threads", "4", "--classes", "0,15",
+                                 "--log-level", "debug"]))
+    here = os.path.dirname(os.path.abspath(__file__))
+    c = sv.load_config(os.path.join(here, "..", "examples", "supervisor.yaml"))
+    assert c.remote_dir == sv.AUTHORIZED_DIR and c.server_args
 
 
 def test_deploy_pushes_only_changed_files(phone, tmp_path):
@@ -187,6 +221,48 @@ def test_token_used_for_launch_and_health(monkeypatch):
     assert "CAT_NPU_TOKEN=s3cret " in remote.started_with[0]
     assert "--token" not in remote.started_with[0]
     assert seen and all(h.get("X-Cat-Npu-Token") == "s3cret" for h in seen)
+
+
+def test_token_never_in_argv_logs_or_errors(monkeypatch, caplog):
+    """Review R2 #2: the token reaches the phone only through stdin; the
+    kubectl/adb argv, the supervisor's log lines and its exceptions never
+    contain it - also when a command fails or times out."""
+    secret = "s3cret-token-123"
+    remote = FakeRemote()
+    c = cfg(token=secret)
+    p = sv.Phone(c, c.phones[0])
+    argvs, stdins = [], []
+    mode = {"fail": None}
+
+    def run(cmd, input=None, capture_output=None, timeout=None):
+        argvs.append(cmd)
+        if input is not None:
+            stdins.append(input)
+        if mode["fail"] == "timeout":
+            raise subprocess.TimeoutExpired(cmd, timeout)
+        if mode["fail"] == "rc":
+            return subprocess.CompletedProcess(cmd, 1, b"", f"sh: bad CAT_NPU_TOKEN={secret}".encode())
+        adb_args = cmd[cmd.index("-s") + 2:]
+        out = remote.adb(*adb_args, stdin=input)
+        return subprocess.CompletedProcess(cmd, 0, out.encode(), b"")
+
+    monkeypatch.setattr(sv.subprocess, "run", run)
+    monkeypatch.setattr(p, "healthy", lambda timeout_s=2.0: {"ok": True})
+    monkeypatch.setattr(sv.time, "sleep", lambda s: None)
+    caplog.set_level(logging.DEBUG, logger="catgw.supervisor")
+
+    assert p.start() == 4242
+    assert f"CAT_NPU_TOKEN={secret}" in remote.started_with[0]      # it did reach the phone
+    assert any(secret.encode() in i for i in stdins)
+    assert all(secret not in " ".join(a) for a in argvs)
+    remote.pid = None
+    for fail in ("rc", "timeout"):
+        mode["fail"] = fail
+        with pytest.raises(sv.AdbError) as exc:
+            p.start()
+        assert secret not in str(exc.value)
+    assert all(secret not in " ".join(a) for a in argvs)
+    assert secret not in caplog.text
 
 
 def test_token_from_env(tmp_path, monkeypatch):
