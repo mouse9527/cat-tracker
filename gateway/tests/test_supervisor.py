@@ -4,7 +4,9 @@ import logging
 import os
 import re
 import shlex
+import shutil
 import subprocess
+import time
 import traceback
 
 import pytest
@@ -59,11 +61,15 @@ class FakeRemote:
         self.started_with: list[str] = []
         self.features = "shell_v2\ncmd\nstat_v2\n"
         self.launch_lost = False   # transport drops the script/output (what exec-in did)
+        self.ctl_calls: list[str] = []
 
     def adb(self, *args, stdin=None, timeout=None):
         self.calls.append((args, stdin is not None))
         if args[0] == "features":
             return self.features
+        if args[:3] == ("shell", "-T", "sh") and stdin is None:
+            assert args[3] == "/data/local/tmp/cat-npu/ctl.sh" and len(args) == 5
+            return self.ctl(args[4])
         if args[:3] == ("shell", "-T", "sh"):
             script = stdin.decode()                   # launch script fed via stdin
         elif args[0] == "exec-in":
@@ -105,6 +111,32 @@ class FakeRemote:
                 self.pid = None
             return ""
         return ""
+
+
+    def ctl(self, verb):
+        """What the generated ctl.sh answers (its real behaviour is tested
+        with sh in test_ctl_script_*)."""
+        self.ctl_calls.append(verb)
+        if verb == "status":
+            if not self.pid:
+                return "stopped\n"
+            return f"{'outdated' if self.exe_deleted else 'running'} {self.pid}\n"
+        if verb == "missing":
+            return "".join(f"missing {n}\n" for n in
+                           [sv.BINARY, "model.bin", *sv.RUNTIME_LIBS, sv.TOKEN_FILE]
+                           if f"/data/local/tmp/cat-npu/{n}" not in self.files)
+        if verb == "start":
+            if self.launch_lost:
+                return ""
+            self.started_with.append("ctl start")
+            self.pid, self.next_pid, self.exe_deleted = self.next_pid, self.next_pid + 1, False
+            return f"{sv.LAUNCH_MARKER} {self.pid}\n"
+        if verb == "stop":
+            self.pid = None
+            return "stopped\n"
+        if verb == "logs":
+            return "log tail\n"
+        raise AssertionError(verb)
 
 
 @pytest.fixture
@@ -589,3 +621,221 @@ def test_unsafe_names_rejected(phone):
         p.path("../etc/passwd")
     with pytest.raises(ValueError):
         p.path("a b")
+
+
+# ----------------------------------------------------------------- ctl mode
+CTL = "/data/local/tmp/cat-npu/ctl.sh"
+ALLOWED_CTL_ADB = {("features",)} | {("shell", "-T", "sh", CTL, v) for v in sv.CTL_VERBS}
+
+
+def ctl_phone(monkeypatch, token="s3cret-ctl", **kw):
+    """A ctl-mode phone whose kubectl calls go through subprocess.run, so the
+    full argv is visible; returns (phone, remote, argvs, stdins)."""
+    remote = FakeRemote()
+    c = cfg(control="ctl", token=token, **kw)
+    p = sv.Phone(c, c.phones[0])
+    argvs, stdins = [], []
+
+    def run(cmd, input=None, capture_output=None, timeout=None):
+        argvs.append(cmd)
+        stdins.append(input)
+        adb_args = cmd[cmd.index("-s") + 2:]
+        out = remote.adb(*adb_args, stdin=input)
+        return subprocess.CompletedProcess(cmd, 0, out.encode(), b"")
+
+    monkeypatch.setattr(sv.subprocess, "run", run)
+    monkeypatch.setattr(p, "healthy", lambda timeout_s=2.0: {"ok": True})
+    monkeypatch.setattr(sv.time, "sleep", lambda s: None)
+    return p, remote, argvs, stdins
+
+
+def test_ctl_mode_only_runs_the_fixed_argv(monkeypatch):
+    """Everything a ctl-mode supervisor does - status, missing, start, stop,
+    logs and a watch-loop restart - is one of the fixed adb argvs a cluster
+    policy can allow, never with stdin (and kubectl without -i)."""
+    p, remote, argvs, stdins = ctl_phone(monkeypatch)
+    put_all(remote)
+    remote.files[f"/data/local/tmp/cat-npu/{sv.TOKEN_FILE}"] = b"s3cret-ctl"
+    assert p.missing_files() == []
+    assert p.start() == 4242
+    assert p.process_info() == (4242, False)
+    assert p.start() == 4242 and remote.started_with == ["ctl start"]
+    assert p.stop() and not p.stop()
+    assert "log tail" in p.log_tail()
+    p.cfg.watch.failures_before_restart = 1
+    p.cfg.watch.min_restart_gap_s = 0
+    health = iter([None])
+    monkeypatch.setattr(p, "healthy", lambda timeout_s=2.0: next(health, {"ok": True}))
+
+    def sleep(s):
+        if s == p.cfg.watch.interval_s:
+            raise Done
+    monkeypatch.setattr(sv.time, "sleep", sleep)
+    with pytest.raises(Done):
+        sv.watch(p.cfg, [p])
+    assert remote.pid == 4243
+    assert set(remote.ctl_calls) == set(sv.CTL_VERBS)
+    prefix = ["kubectl", "-n", "phones", "exec", "deploy/adb-phone-a", "--",
+              "adb", "-s", "phone-a.example:7001"]
+    for cmd in argvs:
+        assert cmd[:9] == prefix, cmd
+        assert tuple(cmd[9:]) in ALLOWED_CTL_ADB, cmd
+    assert all(i is None for i in stdins)
+    assert all("s3cret-ctl" not in " ".join(c) for c in argvs)
+
+
+def test_ctl_mode_missing_files_alert_without_redeploy(monkeypatch):
+    """No bundle_dir in ctl mode: missing files (incl. the token file) only
+    alert; nothing is pushed and nothing outside the fixed argv runs."""
+    c, phones, remotes, alerts = two_phones(monkeypatch)
+    for ph in phones:
+        ph.cfg.control, ph.cfg.token = "ctl", "t"
+    put_all(remotes["phone-a"])                  # token file missing on phone-a
+    put_all(remotes["phone-b"])
+    remotes["phone-b"].files[f"/data/local/tmp/cat-npu/{sv.TOKEN_FILE}"] = b"t"
+    with pytest.raises(Done):
+        sv.watch(c, phones)
+    assert [k for k, _ in alerts] == ["phone-files:phone-a", "phone-restart:phone-b"]
+    assert sv.TOKEN_FILE in alerts[0][1]
+    for r in remotes.values():
+        assert all(a[0] != "exec-in" for a, _ in r.calls)
+
+
+@pytest.mark.parametrize("kw, what", [
+    (dict(control="ctl", token=""), "needs a token"),
+    (dict(control="ctl", token="t", bundle_dir="/b"), "bundle_dir"),
+    (dict(control="adb"), "control must be"),
+    (dict(model_file="token"), "model_file"),
+    (dict(model_file="ctl.sh"), "model_file"),
+])
+def test_ctl_config_validation(kw, what):
+    with pytest.raises(ValueError, match=what):
+        sv.validate(cfg(**kw))
+
+
+def test_install_ctl_pushes_script_and_token_over_stdin(monkeypatch):
+    """install-ctl (operator credentials) writes ctl.sh and the token file;
+    the token only travels over stdin and is not in ctl.sh, argv or logs."""
+    p, remote, argvs, stdins = ctl_phone(monkeypatch, token="s3cret-install")
+    assert p.install_ctl() == [sv.CTL_SCRIPT, sv.TOKEN_FILE]
+    assert remote.files[CTL] == sv.render_ctl(p.cfg).encode()
+    assert remote.files[f"/data/local/tmp/cat-npu/{sv.TOKEN_FILE}"] == b"s3cret-install"
+    assert b"s3cret-install" not in remote.files[CTL]
+    assert all("s3cret-install" not in " ".join(c) for c in argvs)
+    chmods = [c[-1] for c in argvs if c[-1].startswith("chmod ")]
+    assert any(x.startswith("chmod 600 ") and x.endswith(f"/{sv.TOKEN_FILE}") for x in chmods)
+    assert p.install_ctl() == []                 # up to date: nothing pushed again
+
+
+def test_render_ctl_cli_has_no_token(tmp_path, capsys, monkeypatch):
+    f = tmp_path / "s.yaml"
+    f.write_text("control: ctl\nmodel_file: m.bin\nserver_args: [--perf, high]\nphones: []\n")
+    monkeypatch.setenv("CAT_NPU_TOKEN", "s3cret-render")
+    assert sv.main(["-c", str(f), "render-ctl"]) == 0
+    out = capsys.readouterr().out
+    assert "s3cret-render" not in out
+    assert "--perf high" in out and "/data/local/tmp/cat-npu/m.bin" in out
+    for verb in sv.CTL_VERBS:
+        assert f"\n{verb})\n" in out
+
+
+def _local_ctl(tmp_path, **kw):
+    """ctl.sh rendered for the authorised dir, with that path swapped for a
+    temp dir so it can run here with sh."""
+    script = sv.render_ctl(cfg(control="ctl", token="t", **kw))
+    d = tmp_path / "cat-npu"
+    d.mkdir()
+    path = d / "ctl.sh"
+    path.write_text(script.replace("/data/local/tmp/cat-npu", str(d)))
+    return d, path
+
+
+def _sh(path, verb):
+    return subprocess.run(["sh", str(path), verb], capture_output=True, text=True, timeout=20)
+
+
+needs_sh = pytest.mark.skipif(not shutil.which("sh"), reason="needs sh")
+
+
+@needs_sh
+def test_ctl_script_syntax_and_verbs(tmp_path):
+    d, ctl = _local_ctl(tmp_path)
+    assert subprocess.run(["sh", "-n", str(ctl)]).returncode == 0
+    assert _sh(ctl, "status").stdout == "stopped\n"
+    assert _sh(ctl, "stop").stdout == "stopped\n"
+    missing = _sh(ctl, "missing").stdout.split("\n")
+    assert missing[:-1] == [f"missing {n}" for n in
+                            [sv.BINARY, "model.bin", *sv.RUNTIME_LIBS, sv.TOKEN_FILE]]
+    for n in [sv.BINARY, "model.bin", *sv.RUNTIME_LIBS]:
+        (d / n).write_bytes(b"x")
+    assert _sh(ctl, "missing").stdout == f"missing {sv.TOKEN_FILE}\n"
+    (d / sv.BINARY).chmod(0o755)
+    assert _sh(ctl, "start").returncode == 12          # no token file: refuses to start
+    for bad in ("", "sh", "status;id", "restart"):
+        r = _sh(ctl, bad)
+        assert r.returncode == 2 and r.stdout == ""
+    # a pidfile naming some other process is not ours: never reported or killed
+    (d / "server.pid").write_text(f"{os.getpid()}\n")
+    assert _sh(ctl, "status").stdout == "stopped\n"
+    assert _sh(ctl, "stop").stdout == "stopped\n"
+
+
+FAKE_SERVER_C = r"""
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+int main(int argc, char **argv) {
+    const char *pf = 0, *tok = getenv("CAT_NPU_TOKEN");
+    for (int i = 1; i + 1 < argc; i++) if (!strcmp(argv[i], "--pidfile")) pf = argv[i + 1];
+    if (!tok || strcmp(tok, "t") || !pf) return 3;
+    FILE *f = fopen(pf, "w");
+    if (!f) return 4;
+    fprintf(f, "%d\n", (int)getpid());
+    fclose(f);
+    for (;;) pause();
+}
+"""
+
+
+@needs_sh
+@pytest.mark.skipif(not (shutil.which("cc") and shutil.which("setsid") and shutil.which("nohup")),
+                    reason="needs cc, setsid and nohup")
+def test_ctl_script_start_status_stop_with_a_real_process(tmp_path):
+    """start detaches the server with the token from the token file in its
+    environment; status finds it by pidfile + /proc/<pid>/exe; stop ends
+    exactly that process."""
+    d, ctl = _local_ctl(tmp_path)
+    src = tmp_path / "fake.c"
+    src.write_text(FAKE_SERVER_C)
+    subprocess.run(["cc", "-o", str(d / sv.BINARY), str(src)], check=True)
+    for n in ["model.bin", *sv.RUNTIME_LIBS]:
+        (d / n).write_bytes(b"x")
+    (d / sv.TOKEN_FILE).write_text("t")
+    pid = None
+    try:
+        r = _sh(ctl, "start")
+        assert r.returncode == 0 and r.stdout.startswith(sv.LAUNCH_MARKER), r
+        for _ in range(100):
+            st = _sh(ctl, "status").stdout.split()
+            if st[0] == "running":
+                pid = int(st[1])
+                break
+            time.sleep(0.05)
+        assert pid, "server did not come up"
+        environ = open(f"/proc/{pid}/environ", "rb").read().split(b"\0")
+        assert b"CAT_NPU_TOKEN=t" in environ
+        assert _sh(ctl, "start").stdout.startswith(f"{sv.LAUNCH_MARKER} {pid}")  # no 2nd one
+        assert _sh(ctl, "stop").stdout == f"stopped {pid}\n"
+        assert _sh(ctl, "status").stdout == "stopped\n"
+        for _ in range(100):
+            if not os.path.exists(f"/proc/{pid}") or \
+                    open(f"/proc/{pid}/stat").read().split()[2] == "Z":
+                break
+            time.sleep(0.05)
+        else:
+            raise AssertionError("process still running after stop")
+        pid = None
+    finally:
+        if pid:
+            os.kill(pid, 9)

@@ -12,6 +12,21 @@ binary.  No su, no settings, no pkill by name.
   python -m catgw.supervisor -c supervisor.yaml start   --phone phone-a
   python -m catgw.supervisor -c supervisor.yaml status
   python -m catgw.supervisor -c supervisor.yaml watch            # long-running
+
+Control modes (`control:` in the config):
+
+  inline (default)  every action is a shell script sent through
+                    `adb shell` - simple, but whoever holds the kubectl
+                    credentials can run anything as the phone's shell user.
+  ctl               `deploy` / `install-ctl` (operator, admin credentials)
+                    put a generated control script `ctl.sh` and the token
+                    file on the phone; afterwards the supervisor only runs
+                    `adb -s <serial> features` and
+                    `adb -s <serial> shell -T sh <remote_dir>/ctl.sh <verb>`
+                    with verb in CTL_VERBS, without stdin.  That fixed argv
+                    can be enforced on the cluster side (e.g. an admission
+                    policy on pods/exec), so stolen supervisor credentials
+                    can only check, start and stop this service.
 """
 from __future__ import annotations
 
@@ -82,9 +97,16 @@ class SupervisorConfig:
     bark_url: str = ""
     command_timeout_s: float = 60.0
     token: str = ""             # shared secret for the phone API; env CAT_NPU_TOKEN wins
+    control: str = "inline"     # inline | ctl (see module docstring)
 
 
 LAUNCH_MARKER = "cat-npu-launched"
+CONTROL_MODES = ("inline", "ctl")
+CTL_SCRIPT = "ctl.sh"
+TOKEN_FILE = "token"
+# The only arguments ctl.sh accepts, i.e. everything a supervisor in ctl mode
+# ever asks the phone to do.
+CTL_VERBS = ("status", "missing", "start", "stop", "logs")
 
 
 def load_config(path: str) -> SupervisorConfig:
@@ -163,7 +185,17 @@ def validate(cfg: SupervisorConfig) -> None:
     cfg.remote_dir = d
     if not SAFE_NAME.match(cfg.model_file):
         raise ValueError("model_file must be a plain file name")
+    if cfg.model_file in (CTL_SCRIPT, TOKEN_FILE):
+        raise ValueError(f"model_file may not be {CTL_SCRIPT} or {TOKEN_FILE}")
     validate_server_args(cfg.server_args)
+    if cfg.control not in CONTROL_MODES:
+        raise ValueError(f"control must be one of: {', '.join(CONTROL_MODES)}")
+    if cfg.control == "ctl" and not cfg.token:
+        raise ValueError("control: ctl needs a token (token: or env CAT_NPU_TOKEN): ctl.sh "
+                         "starts the service with the token file next to it")
+    if cfg.control == "ctl" and cfg.bundle_dir:
+        raise ValueError("control: ctl can not redeploy files from watch; leave bundle_dir "
+                         "empty and run `deploy` with operator credentials")
 
 
 def validate_server_args(args: list[str]) -> None:
@@ -206,8 +238,11 @@ class Phone:
 
     # ------------------------------------------------------------- adb plumbing
     def _adb(self, *adb_args: str, stdin: bytes | None = None, timeout: float | None = None) -> str:
-        cmd = [*self.cfg.kubectl, "-n", self.pc.namespace, "exec", "-i", self.pc.target, "--",
-               "adb", "-s", self.pc.adb_serial, *adb_args]
+        # ctl mode never feeds stdin to supervision commands, so it does not
+        # ask for it either (a cluster policy can then require stdin=false).
+        interactive = ["-i"] if stdin is not None or self.cfg.control == "inline" else []
+        cmd = [*self.cfg.kubectl, "-n", self.pc.namespace, "exec", *interactive, self.pc.target,
+               "--", "adb", "-s", self.pc.adb_serial, *adb_args]
         log.info("[%s] adb %s", self.pc.name, self._redact(" ".join(adb_args))[:300])
         try:
             p = subprocess.run(cmd, input=stdin, capture_output=True,
@@ -249,6 +284,24 @@ class Phone:
     def shell(self, script: str, timeout: float | None = None) -> str:
         return self._adb("shell", script, timeout=timeout)
 
+    @property
+    def ctl(self) -> bool:
+        return self.cfg.control == "ctl"
+
+    def ctl_args(self, verb: str) -> tuple[str, ...]:
+        """adb arguments of one ctl.sh call - the complete set a cluster
+        policy has to allow is these for every verb in CTL_VERBS, plus
+        ("features",)."""
+        if verb not in CTL_VERBS:
+            raise ValueError(f"unknown ctl verb {verb!r}")
+        return ("shell", "-T", "sh", self.path(CTL_SCRIPT), verb)
+
+    def run_ctl(self, verb: str, timeout: float | None = None) -> str:
+        """Run `sh ctl.sh <verb>` over the shell protocol (exit code comes
+        back, no PTY), with no stdin."""
+        self._require_shell_v2()
+        return self._adb(*self.ctl_args(verb), timeout=timeout)
+
     def path(self, name: str) -> str:
         if not SAFE_NAME.match(name):
             raise ValueError(f"unsafe remote file name {name!r}")
@@ -276,23 +329,47 @@ class Phone:
             if remote.get(name) == digest:
                 log.info("[%s] %s up to date", self.pc.name, name)
                 continue
-            tmp = self.path(f".{name}.tmp")
-            self._adb("exec-in", f"cat > {shlex.quote(tmp)}", stdin=data, timeout=600)
-            got = self.shell(f"sha256sum {shlex.quote(tmp)}").split()
-            if not got or got[0] != digest:
-                self.shell(f"rm -f {shlex.quote(tmp)}")
-                raise AdbError(f"checksum mismatch after pushing {name}")
-            mode = "755" if name == BINARY else "644"
-            self.shell(f"chmod {mode} {shlex.quote(tmp)} && mv -f {shlex.quote(tmp)} "
-                       f"{shlex.quote(self.path(name))}")
+            self._push(name, data, "755" if name == BINARY else "644")
             pushed.append(name)
             log.info("[%s] pushed %s (%d bytes, sha256 %s)", self.pc.name, name, len(data),
                      digest[:12])
+        if self.ctl:
+            pushed += self.install_ctl(remote)
         if pushed:
             pid = self.process()
             if pid:
                 log.warning("[%s] pid %d keeps running the old files until `restart`",
                             self.pc.name, pid)
+        return pushed
+
+    def _push(self, name: str, data: bytes, mode: str) -> None:
+        """Write one file under the remote dir: data over stdin to a temp
+        file, verify its sha256, then chmod + rename into place."""
+        digest = hashlib.sha256(data).hexdigest()
+        tmp = self.path(f".{name}.tmp")
+        self._adb("exec-in", f"cat > {shlex.quote(tmp)}", stdin=data, timeout=600)
+        got = self.shell(f"sha256sum {shlex.quote(tmp)}").split()
+        if not got or got[0] != digest:
+            self.shell(f"rm -f {shlex.quote(tmp)}")
+            raise AdbError(f"checksum mismatch after pushing {name}")
+        self.shell(f"chmod {mode} {shlex.quote(tmp)} && mv -f {shlex.quote(tmp)} "
+                   f"{shlex.quote(self.path(name))}")
+
+    def install_ctl(self, remote: dict[str, str] | None = None) -> list[str]:
+        """Put ctl.sh and the token file on the phone (operator action: needs
+        credentials that may write files, which a ctl-mode supervisor's do
+        not).  The token travels over stdin only and is never logged."""
+        if not self.cfg.token:
+            raise ValueError("control: ctl needs a token (token: or env CAT_NPU_TOKEN)")
+        remote = self.remote_sha256() if remote is None else remote
+        pushed = []
+        for name, data, mode in ((CTL_SCRIPT, render_ctl(self.cfg).encode(), "644"),
+                                 (TOKEN_FILE, self.cfg.token.encode(), "600")):
+            if remote.get(name) == hashlib.sha256(data).hexdigest():
+                continue
+            self._push(name, data, mode)
+            pushed.append(name)
+            log.info("[%s] installed %s", self.pc.name, name)
         return pushed
 
     def _is_ours(self, pid_expr: str) -> str:
@@ -314,7 +391,8 @@ class Phone:
 
     def process_info(self) -> tuple[int | None, bool]:
         """(pid, outdated): outdated = running an old binary replaced by deploy."""
-        out = self.shell(self._pid_check_script()).strip().split()
+        out = (self.run_ctl("status") if self.ctl
+               else self.shell(self._pid_check_script())).strip().split()
         if len(out) == 2 and out[0] in ("running", "outdated") and out[1].isdigit():
             return int(out[1]), out[0] == "outdated"
         return None, False
@@ -323,13 +401,16 @@ class Phone:
         return self.process_info()[0]
 
     def required_files(self) -> list[str]:
-        return [BINARY, self.cfg.model_file, *RUNTIME_LIBS]
+        return required_files(self.cfg)
 
     def missing_files(self) -> list[str]:
         """Files needed to start that are not on the phone (empty = complete)."""
-        script = "; ".join(f"[ -s {shlex.quote(self.path(n))} ] || echo missing {n}"
-                           for n in self.required_files())
-        out = self.shell(f"{script}; true")
+        if self.ctl:
+            out = self.run_ctl("missing")
+        else:
+            script = "; ".join(f"[ -s {shlex.quote(self.path(n))} ] || echo missing {n}"
+                               for n in self.required_files())
+            out = self.shell(f"{script}; true")
         return [line.split(None, 1)[1] for line in out.splitlines()
                 if line.startswith("missing ") and len(line.split(None, 1)) == 2]
 
@@ -345,19 +426,30 @@ class Phone:
             else:
                 log.info("[%s] already running (pid %d)", self.pc.name, pid)
             return pid
+        if self.ctl:
+            out = self.run_ctl("start")
+        else:
+            out = self.shell_stdin(self._launch_script())
+        if LAUNCH_MARKER not in out:
+            raise AdbError("launch script did not confirm the launch (no marker in its output)")
+        for _ in range(40):  # model load + warm-up take well under 10 s
+            time.sleep(0.5)
+            pid = self.process()
+            if pid and self.healthy():
+                log.info("[%s] started, pid %d", self.pc.name, pid)
+                return pid
+        raise AdbError(self._redact(f"service did not become healthy; log tail:\n{self.log_tail()}"))
+
+    def log_tail(self) -> str:
+        if self.ctl:
+            return self.run_ctl("logs")
+        return self.shell(f"tail -n 50 {shlex.quote(self.path('server.log'))} 2>/dev/null; "
+                          f"tail -n 5 {shlex.quote(self.path('nohup.out'))} 2>/dev/null; true")
+
+    def _launch_script(self) -> str:
         d = shlex.quote(self.dir)
-        adsp = shlex.quote(f"{self.dir};/vendor/lib/rfsa/adsp;/vendor/dsp/cdsp;/odm/lib/rfsa/adsp")
-        args = [
-            self.path(BINARY),
-            "--model", self.path(self.cfg.model_file),
-            "--port", str(self.cfg.port),
-            "--log", self.path("server.log"),
-            "--pidfile", self.path("server.pid"),
-            "--backend-lib", self.path("libQnnHtp.so"),
-            "--system-lib", self.path("libQnnSystem.so"),
-            *self.cfg.server_args,
-        ]
-        cmd = " ".join(shlex.quote(a) for a in args)
+        adsp = shlex.quote(_adsp_path(self.dir))
+        cmd = _server_command(self.cfg)
         # setsid + nohup + redirected stdio: detached from the adb session, so
         # `adb disconnect` or the pod's adb server going away does not kill it.
         # The token goes to the server's environment (not its argv, so not in
@@ -368,7 +460,7 @@ class Phone:
         # exits non-zero, which shell_stdin turns into AdbError; the marker
         # line proves the script ran to the end.
         token_env = f"CAT_NPU_TOKEN={shlex.quote(self.cfg.token)} " if self.cfg.token else ""
-        script = (
+        return (
             "trap '' HUP\n"
             f"cd {d} || exit 10\n"
             f"[ -x {shlex.quote(self.path(BINARY))} ] || exit 11\n"
@@ -376,23 +468,17 @@ class Phone:
             f"setsid nohup {cmd} > {shlex.quote(self.path('nohup.out'))} 2>&1 < /dev/null &\n"
             f"echo {LAUNCH_MARKER} $!\n"
             "exit 0\n")
-        out = self.shell_stdin(script)
-        if LAUNCH_MARKER not in out:
-            raise AdbError("launch script did not confirm the launch (no marker in its output)")
-        for _ in range(40):  # model load + warm-up take well under 10 s
-            time.sleep(0.5)
-            pid = self.process()
-            if pid and self.healthy():
-                log.info("[%s] started, pid %d", self.pc.name, pid)
-                return pid
-        tail = self.shell(f"tail -n 20 {shlex.quote(self.path('server.log'))} 2>/dev/null; "
-                          f"tail -n 5 {shlex.quote(self.path('nohup.out'))} 2>/dev/null; true")
-        raise AdbError(self._redact(f"service did not become healthy; log tail:\n{tail}"))
 
     def stop(self) -> bool:
         pid = self.process()
         if not pid:
             return False
+        if self.ctl:
+            self.run_ctl("stop")
+            if self.process() == pid:
+                raise AdbError(f"pid {pid} is still running after ctl.sh stop")
+            log.info("[%s] stopped pid %d", self.pc.name, pid)
+            return True
         ours = self._is_ours("$pid")
         # Re-verify the pid right before each signal.
         self.shell(
@@ -413,6 +499,132 @@ class Phone:
             return info if r.status == 200 and info.get("ok") else None
         except Exception:  # noqa: BLE001
             return None
+
+
+def required_files(cfg: SupervisorConfig) -> list[str]:
+    """Files the service needs to start (ctl mode: plus the token file)."""
+    extra = [TOKEN_FILE] if cfg.control == "ctl" else []
+    return [BINARY, cfg.model_file, *RUNTIME_LIBS, *extra]
+
+
+def _adsp_path(remote_dir: str) -> str:
+    return f"{remote_dir};/vendor/lib/rfsa/adsp;/vendor/dsp/cdsp;/odm/lib/rfsa/adsp"
+
+
+def _server_command(cfg: SupervisorConfig) -> str:
+    """The server's command line, shell-quoted (no token: that goes via env)."""
+    d = cfg.remote_dir.rstrip("/")
+    args = [
+        f"{d}/{BINARY}",
+        "--model", f"{d}/{cfg.model_file}",
+        "--port", str(cfg.port),
+        "--log", f"{d}/server.log",
+        "--pidfile", f"{d}/server.pid",
+        "--backend-lib", f"{d}/libQnnHtp.so",
+        "--system-lib", f"{d}/libQnnSystem.so",
+        *cfg.server_args,
+    ]
+    return " ".join(shlex.quote(a) for a in args)
+
+
+CTL_TEMPLATE = r"""# cat-npu control script - generated by `python -m catgw.supervisor render-ctl`.
+# Do not edit on the phone: re-run `install-ctl` / `deploy` instead.
+# Usage: sh @CTL@ status|missing|start|stop|logs
+# Only this service is touched: files under @DIR_TEXT@, and only the
+# process whose pidfile AND /proc/<pid>/exe both point at our binary.
+trap '' HUP
+D=@DIR@
+EXE=@EXE@
+PIDFILE=@PIDFILE@
+ours() {
+  e=$(readlink "/proc/$1/exe" 2>/dev/null)
+  [ "$e" = "$EXE" ] || [ "$e" = "$EXE (deleted)" ]
+}
+cur_pid() {
+  p=$(cat "$PIDFILE" 2>/dev/null)
+  case "$p" in ''|*[!0-9]*) return 1 ;; esac
+  ours "$p" || return 1
+  echo "$p"
+}
+case "${1:-}" in
+status)
+  if p=$(cur_pid); then
+    if [ "$(readlink "/proc/$p/exe" 2>/dev/null)" = "$EXE" ]; then
+      echo "running $p"
+    else
+      echo "outdated $p"
+    fi
+  else
+    echo stopped
+  fi
+  ;;
+missing)
+  for f in @REQUIRED@; do
+    [ -s "$D/$f" ] || echo "missing $f"
+  done
+  ;;
+start)
+  if p=$(cur_pid); then
+    echo "@MARKER@ $p already running"
+    exit 0
+  fi
+  cd "$D" || exit 10
+  [ -x "$EXE" ] || exit 11
+  [ -s "$D/@TOKEN_FILE@" ] || exit 12
+  CAT_NPU_TOKEN=$(cat "$D/@TOKEN_FILE@") || exit 13
+  export CAT_NPU_TOKEN
+  LD_LIBRARY_PATH="$D" ADSP_LIBRARY_PATH=@ADSP@     setsid nohup @CMD@ > "$D/nohup.out" 2>&1 < /dev/null &
+  echo "@MARKER@ $!"
+  exit 0
+  ;;
+stop)
+  p=$(cur_pid) || { echo stopped; exit 0; }
+  kill "$p"
+  i=0
+  while [ "$i" -lt 20 ] && [ -d "/proc/$p" ]; do
+    sleep 0.25
+    i=$((i + 1))
+  done
+  if [ -d "/proc/$p" ] && ours "$p"; then
+    kill -9 "$p"
+  fi
+  echo "stopped $p"
+  ;;
+logs)
+  tail -n 50 "$D/server.log" 2>/dev/null
+  tail -n 5 "$D/nohup.out" 2>/dev/null
+  exit 0
+  ;;
+*)
+  echo "usage: sh @CTL@ status|missing|start|stop|logs" >&2
+  exit 2
+  ;;
+esac
+"""
+
+
+def render_ctl(cfg: SupervisorConfig) -> str:
+    """ctl.sh for this config.  Contains paths, port and tuning options -
+    never the token (start reads it from the token file next to it)."""
+    validate(cfg)
+    d = cfg.remote_dir.rstrip("/")
+    q = shlex.quote
+    subst = {
+        "@CTL@": q(f"{d}/{CTL_SCRIPT}"),
+        "@DIR_TEXT@": d,
+        "@DIR@": q(d),
+        "@EXE@": q(f"{d}/{BINARY}"),
+        "@PIDFILE@": q(f"{d}/server.pid"),
+        "@REQUIRED@": " ".join(q(n) for n in required_files(cfg)),
+        "@TOKEN_FILE@": TOKEN_FILE,
+        "@ADSP@": q(_adsp_path(d)),
+        "@CMD@": _server_command(cfg),
+        "@MARKER@": LAUNCH_MARKER,
+    }
+    out = CTL_TEMPLATE
+    for k, v in subst.items():
+        out = out.replace(k, v)
+    return out
 
 
 def bundle_files(cfg: SupervisorConfig, bundle: str, model: str | None) -> dict[str, str]:
@@ -499,7 +711,7 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="catgw.supervisor")
     ap.add_argument("--config", "-c", required=True)
     sub = ap.add_subparsers(dest="cmd", required=True)
-    for c in ("start", "stop", "restart", "status", "logs"):
+    for c in ("start", "stop", "restart", "status", "logs", "install-ctl"):
         sp = sub.add_parser(c)
         sp.add_argument("--phone", action="append", help="phone name (default: all)")
     dp = sub.add_parser("deploy")
@@ -507,6 +719,7 @@ def main(argv: list[str] | None = None) -> int:
     dp.add_argument("--bundle", required=True, help="directory from the Actions artifact")
     dp.add_argument("--model", help="HTP context binary to push as model_file")
     sub.add_parser("watch")
+    sub.add_parser("render-ctl", help="print the ctl.sh for this config (no adb, no token)")
     args = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
@@ -515,6 +728,9 @@ def main(argv: list[str] | None = None) -> int:
     except (ValueError, TypeError) as exc:
         print(f"config error: {exc}", file=sys.stderr)
         return 2
+    if args.cmd == "render-ctl":
+        sys.stdout.write(render_ctl(cfg))
+        return 0
     wanted = getattr(args, "phone", None)
     phones = [Phone(cfg, pc) for pc in cfg.phones if not wanted or pc.name in wanted]
     if not phones:
@@ -543,8 +759,10 @@ def main(argv: list[str] | None = None) -> int:
                 print(json.dumps({"phone": p.pc.name, "pid": pid, "outdated_binary": outdated,
                                   "health": info}, indent=2))
             elif args.cmd == "logs":
-                print(p.shell(f"tail -n 50 {shlex.quote(p.path('server.log'))} 2>/dev/null; true"))
-        except (AdbError, BundleError, OSError) as exc:
+                print(p.log_tail())
+            elif args.cmd == "install-ctl":
+                print(f"{p.pc.name}: installed {p.install_ctl() or 'nothing (up to date)'}")
+        except (AdbError, BundleError, OSError, ValueError) as exc:
             print(f"{p.pc.name}: {exc}", file=sys.stderr)
             rc = 1
     return rc

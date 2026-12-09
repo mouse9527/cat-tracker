@@ -16,7 +16,13 @@ Frigate (REQ, 200 ms timeout) ──zmq──▶ catgw (ROUTER) ──HTTP──
 * **Budget** – every request is answered within `budget_ms` (180) of arrival,
   below Frigate's 200 ms: a deadline guard in the ZMQ loop sends empty
   detections if the backends have not answered.  A Frigate timeout would make
-  it drop the socket and re-handshake, losing more frames.
+  it drop the socket and re-handshake, losing more frames.  Keep
+  `budget_ms` below the client's `request_timeout_ms`.  With two phones and
+  a preferred phone that stops answering, a request first waits the whole
+  `timeout_ms` for it and only then tries the other phone; for that second
+  attempt to get a full `timeout_ms` too, `budget_ms` must be at least
+  `2 × timeout_ms` plus a little margin – raise `request_timeout_ms` on the
+  client accordingly (see the Frigate config below).
 * **Routing** – weighted least-in-flight: cost =
   `ewma_ms × (1 + inflight) × (1 + 5 × error_rate) / weight`.  A failed attempt
   fails over to the next phone inside the same request (attempt timeout
@@ -41,7 +47,7 @@ detectors:
   phone_npu:
     type: zmq
     endpoint: tcp://catgw.<namespace>.svc.cluster.local:5555
-    request_timeout_ms: 200
+    request_timeout_ms: 200    # must be above the gateway's budget_ms
 model:
   path: /config/model_cache/yolov8n.onnx    # any existing file; only the name is sent
   model_type: yolo-generic
@@ -108,7 +114,7 @@ Image: `ghcr.io/mouse9527/cat-tracker-gateway:sha-<short sha>` (public,
 
 ## Supervisor
 
-`python -m catgw.supervisor -c supervisor.yaml {deploy,start,stop,restart,status,logs,watch}`
+`python -m catgw.supervisor -c supervisor.yaml {deploy,start,stop,restart,status,logs,watch,install-ctl,render-ctl}`
 drives the phones through `kubectl -n <namespace> exec -i <target> -- adb -s <serial> …`
 (per phone `namespace`, `target`, `adb_serial` and `url` in the config; see
 `examples/supervisor.yaml` – all host names there are placeholders).
@@ -133,6 +139,37 @@ no SIGHUP; the remote exit code comes back), so the token is in no
 kubectl/adb argv, log line or error message, and a failed launch is an
 error at once.  Config errors name the field, never its value; unknown
 keys (supervisor and gateway config) are counted, never printed.
+
+### `control: ctl` – fixed commands only
+
+With the default `control: inline` every action is a shell script sent via
+`adb shell`, so whoever holds the supervisor's kubectl credentials can run
+anything as the phone's shell user.  With `control: ctl`:
+
+* An operator (credentials that may write files) runs `deploy` or
+  `install-ctl`, which put a generated `ctl.sh` (`render-ctl` prints it; it
+  holds paths, port and tuning options, never the token) and a `token` file
+  (mode 600, sent over stdin) into `remote_dir`.
+* The supervisor itself then only runs these adb argvs, always without
+  stdin (`kubectl exec` without `-i`):
+
+  ```
+  adb -s <serial> features
+  adb -s <serial> shell -T sh <remote_dir>/ctl.sh status|missing|start|stop|logs
+  ```
+
+  `ctl.sh` accepts nothing else (exit 2).  `stop` signals only the pid from
+  the pidfile whose `/proc/<pid>/exe` is our binary; `start` refuses
+  without the token file.
+* `watch` can not redeploy in this mode (`bundle_dir` must be empty);
+  missing files – including `token` – are alerted, not fixed.
+* Enforce the fixed argv where the credentials are checked, e.g. a
+  Kubernetes ValidatingAdmissionPolicy on `pods/exec` (CONNECT; `object` is
+  the `PodExecOptions`) that, for the supervisor's ServiceAccount, requires
+  `stdin == false`, `tty == false`, the phone's own serial and exactly one
+  of the argvs above.  Then a stolen supervisor token can only check, start
+  and stop this service – no other shell commands, no `adb kill-server` /
+  `connect` / `disconnect` against a shared adb server.
 
 ## Tests (CI)
 
