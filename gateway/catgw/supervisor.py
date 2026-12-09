@@ -170,10 +170,16 @@ def _phone_config(i: int, p: Any) -> PhoneConfig:
 def validate(cfg: SupervisorConfig) -> None:
     d = cfg.remote_dir.rstrip("/")
     parts = d.split("/")
+    # Every component below the authorised directory is a plain name
+    # ([A-Za-z0-9._-]): adb joins its arguments into a remote shell command
+    # line, so the fixed-entry commands carry the path unquoted and it must
+    # mean the same to the phone's shell as to an exec allowlist.
+    below = d[len(AUTHORIZED_DIR) + 1:].split("/") if d != AUTHORIZED_DIR else []
     if ".." in parts or "." in parts or "//" in cfg.remote_dir or not (
-            d == AUTHORIZED_DIR or d.startswith(AUTHORIZED_DIR + "/")):
+            d == AUTHORIZED_DIR or d.startswith(AUTHORIZED_DIR + "/")) or not all(
+            SAFE_NAME.match(c) for c in below):
         raise ValueError(f"remote_dir must be {AUTHORIZED_DIR} or a directory below it "
-                         "(no '.', '..' or '//')")
+                         "(no '.', '..' or '//'; names only of A-Z a-z 0-9 . _ -)")
     cfg.remote_dir = d
     if not SAFE_NAME.match(cfg.model_file):
         raise ValueError("model_file must be a plain file name")
@@ -468,11 +474,18 @@ class Phone:
             digest = hashlib.sha256(data).hexdigest()
             if remote.get(name) == digest:
                 log.info("[%s] %s up to date", self.pc.name, name)
+                if secret:
+                    self._ensure_private(name, mode)    # same content, maybe wrong mode
                 continue
             tmp = self.path(f".{name}.tmp")
-            # A secret is created unreadable for others from the first byte.
-            umask = "umask 077; " if secret else ""
-            self._adb("exec-in", f"{umask}cat > {shlex.quote(tmp)}", stdin=data, timeout=600)
+            q = shlex.quote(tmp)
+            # A secret goes into a file this command creates itself (any
+            # leftover is removed first; noclobber fails rather than reuse
+            # one that reappeared), so it is unreadable for others from the
+            # first byte.  umask alone would not narrow a reused file.
+            write = (f"umask 077 && rm -f {q} && set -C && cat > {q}" if secret
+                     else f"cat > {q}")
+            self._adb("exec-in", write, stdin=data, timeout=600)
             got = self.shell(f"sha256sum {shlex.quote(tmp)}").split()
             if not got or got[0] != digest:
                 self.shell(f"rm -f {shlex.quote(tmp)}")
@@ -481,6 +494,7 @@ class Phone:
                        f"{shlex.quote(self.path(name))}")
             pushed.append(name)
             if secret:
+                self._ensure_private(name, mode)
                 log.info("[%s] pushed %s (mode %s)", self.pc.name, name, mode)
             else:
                 log.info("[%s] pushed %s (%d bytes, sha256 %s)", self.pc.name, name, len(data),
@@ -491,6 +505,13 @@ class Phone:
                 log.warning("[%s] pid %d keeps running the old files until `restart`",
                             self.pc.name, pid)
         return pushed
+
+    def _ensure_private(self, name: str, mode: str) -> None:
+        """Set and verify the final mode of a secret file on the phone."""
+        f = shlex.quote(self.path(name))
+        got = self.shell(f"chmod {mode} {f} && stat -c %a {f}").strip()
+        if got != mode:
+            raise AdbError(f"{name} on the phone has mode {got[:8]!r}, expected {mode}")
 
     def _is_ours(self, pid_expr: str) -> str:
         """Shell test: /proc/<pid>/exe is our binary.  After `deploy` replaced

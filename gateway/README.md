@@ -142,9 +142,15 @@ pin down command by command:
 * `deploy` (run by an operator, as before) additionally pushes
   `<remote_dir>/ctl.sh`, generated from the config (directory, port, model,
   `server_args`, whether a token is required), and, with a token,
-  `<remote_dir>/token` (created under `umask 077`, mode 600).  The token is
-  in no argv, script or log line; `ctl.sh start` reads it into the
-  service's environment.
+  `<remote_dir>/token`, written into a temp file the write command creates
+  itself (`umask 077`, leftover removed, noclobber), then mode 600; the mode
+  is set and read back on every `deploy`, also when the content is already
+  up to date.  The token is in no argv, script or log line; `ctl.sh start`
+  reads it into the service's environment.
+* `remote_dir` below `/data/local/tmp/cat-npu` may only use plain names
+  (`A-Z a-z 0-9 . _ -`): adb joins its arguments into one remote shell
+  line, so the path in the commands below must mean the same to the phone's
+  shell as to an allowlist.
 * Every other command – everything `watch` does, and `start`, `stop`,
   `restart`, `status`, `logs` – is one of five fixed execs, without stdin
   or tty and without any variable argument (no pid):

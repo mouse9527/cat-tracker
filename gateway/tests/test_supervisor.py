@@ -134,8 +134,27 @@ def test_remote_dir_restricted_to_authorised_dir(tmp_path, remote_dir):
         sv.Phone(cfg(remote_dir=remote_dir), cfg().phones[0])
 
 
+@pytest.mark.parametrize("remote_dir", [
+    "/data/local/tmp/cat-npu/a b",   # adb joins its args into a remote shell line:
+    "/data/local/tmp/cat-npu/a;id",  # only plain names may follow the authorised dir
+    "/data/local/tmp/cat-npu/$(id)",
+    "/data/local/tmp/cat-npu/x'y",
+    "/data/local/tmp/cat-npu/v2/*",
+    "/data/local/tmp/cat-npu/a\tb",
+])
+def test_remote_dir_components_are_plain_names(tmp_path, remote_dir):
+    f = tmp_path / "s.yaml"
+    f.write_text(f"remote_dir: {json.dumps(remote_dir)}\nphones: []\n")
+    with pytest.raises(ValueError, match="names only"):
+        sv.load_config(str(f))
+    for fixed in (False, True):
+        with pytest.raises(ValueError):
+            sv.Phone(cfg(remote_dir=remote_dir, fixed_entry=fixed), cfg().phones[0])
+
+
 @pytest.mark.parametrize("remote_dir", ["/data/local/tmp/cat-npu", "/data/local/tmp/cat-npu/",
-                                        "/data/local/tmp/cat-npu/v2"])
+                                        "/data/local/tmp/cat-npu/v2",
+                                        "/data/local/tmp/cat-npu/v2/a_b-1.0"])
 def test_remote_dir_accepted(tmp_path, remote_dir):
     f = tmp_path / "s.yaml"
     f.write_text(f"remote_dir: {remote_dir}\nphones: []\n")
@@ -614,6 +633,8 @@ class FakeCtlPhone:
         self.pid = None
         self.next_pid = 4242
         self.stuck = False        # survives SIGKILL
+        self.chmod_ignored = False  # chmod "succeeds" but the mode stays
+        self.modes: dict[str, str] = {}
         self.argvs: list[tuple[list[str], bool]] = []
 
     def install(self, script_cfg=None, skip=()):
@@ -637,7 +658,14 @@ class FakeCtlPhone:
                 return err(2, f"sh: {CTL}: No such file or directory")
             return self.ctl(a[3], ok, err)
         if a[0] == "exec-in":
-            self.files[re.search(r"cat > (\S+)", a[1]).group(1)] = input
+            path = re.search(r"cat > (\S+)", a[1]).group(1)
+            if "rm -f" in a[1]:
+                self.files.pop(path, None)
+                self.modes.pop(path, None)
+            if "set -C" in a[1] and path in self.files:
+                return ok()                       # noclobber: nothing written
+            self.files[path] = input
+            self.modes.setdefault(path, "600" if "umask 077" in a[1] else "644")
             return ok()
         if a[0] == "shell" and len(a) == 2:
             s = a[1]
@@ -647,11 +675,17 @@ class FakeCtlPhone:
             if s.startswith("sha256sum"):
                 p = shlex.split(s)[1]
                 return ok(f"{hashlib.sha256(self.files[p]).hexdigest()}  {p}\n")
+            if s.startswith("chmod") and "stat -c %a" in s:
+                path = shlex.split(s)[2]
+                if not self.chmod_ignored:
+                    self.modes[path] = shlex.split(s)[1]
+                return ok(self.modes.get(path, "644") + "\n")
             if s.startswith("chmod"):
                 parts = shlex.split(s)
                 self.files[parts[-1]] = self.files.pop(parts[-2])
-                self.modes = getattr(self, "modes", {})
-                self.modes[parts[-1]] = parts[1]
+                self.modes.pop(parts[-2], None)
+                if not self.chmod_ignored:
+                    self.modes[parts[-1]] = parts[1]
                 return ok()
         return err(1, "unexpected command")
 
@@ -819,7 +853,8 @@ def test_fixed_entry_deploy_pushes_script_and_token_file(monkeypatch, tmp_path, 
     assert fake.files[f"{DIR}/token"] == secret.encode()
     assert fake.modes[f"{DIR}/token"] == "600" and fake.modes[CTL] == "644"
     token_push = [a for a, s in fake.argvs if s and f"{DIR}/.token.tmp" in a[-1]]
-    assert token_push and token_push[0][-1].startswith("umask 077; ")
+    assert token_push and token_push[0][-1] == (f"umask 077 && rm -f {DIR}/.token.tmp && "
+                                                f"set -C && cat > {DIR}/.token.tmp")
     assert all(secret not in " ".join(a) for a, _ in fake.argvs)
     assert secret not in caplog.text
     assert secret not in sv.ctl_script(c)                  # only NEED_TOKEN=1
@@ -900,8 +935,12 @@ def host_ctl(tmp_path):
         return r.returncode, r.stdout, r.stderr
 
     yield d, port, ctl
+    # Only ever kill the service this fixture started: some tests put a
+    # foreign pid (pytest's own) into the pidfile.
     try:
-        os.kill(int((d / "server.pid").read_text().strip()), 9)
+        pid = int((d / "server.pid").read_text().strip())
+        if not _not_ours(pid, d):
+            os.kill(pid, 9)
     except (OSError, ValueError):
         pass
 
@@ -990,3 +1029,54 @@ def test_ctl_script_rejects_other_arguments(host_ctl, args):
     rc, out, err = ctl(*args)
     assert rc == 2 and out == "" and "usage" in err
     assert not (d / "server.pid").exists()
+
+
+def test_fixed_entry_token_mode_corrected_and_verified(monkeypatch, tmp_path):
+    """A token already on the phone with the same content but mode 644 is not
+    skipped as "up to date": its mode is set to 600 and read back; a mode
+    that does not stick is an error.  A leftover world-readable temp file is
+    replaced, never reused."""
+    secret = "s3cret-token-123"
+    c = fixed_cfg(token=secret)
+    fake = FakeCtlPhone(c)
+    fake.files[f"{DIR}/.token.tmp"] = b"stale"
+    fake.modes[f"{DIR}/.token.tmp"] = "644"
+    p = sv.Phone(c, c.phones[0])
+    monkeypatch.setattr(sv.subprocess, "run", fake.run)
+    make_bundle(tmp_path)
+    files = sv.bundle_files(c, str(tmp_path), str(tmp_path / "model.bin"))
+    assert "token" in p.deploy(files)
+    assert fake.modes[f"{DIR}/token"] == "600"
+    fake.modes[f"{DIR}/token"] = "644"                     # same content, wrong mode
+    assert p.deploy(files) == []
+    assert fake.modes[f"{DIR}/token"] == "600"
+    fake.modes[f"{DIR}/token"] = "644"
+    fake.chmod_ignored = True
+    with pytest.raises(sv.AdbError, match="mode"):
+        p.deploy(files)
+
+
+def test_token_write_command_never_reuses_a_readable_file(monkeypatch, tmp_path):
+    """The command deploy sends to write the token, run by a real shell:
+    a leftover 0644 temp file is replaced by a new file that is 0600
+    before anything else touches it."""
+    import shutil
+    if not shutil.which("sh") or os.name != "posix":
+        pytest.skip("needs a POSIX shell")
+    c = fixed_cfg(token="tok-123")
+    fake = FakeCtlPhone(c)
+    monkeypatch.setattr(sv.subprocess, "run", fake.run)
+    make_bundle(tmp_path / "b")
+    sv.Phone(c, c.phones[0]).deploy(
+        sv.bundle_files(c, str(tmp_path / "b"), str(tmp_path / "b" / "model.bin")))
+    cmd = [a[-1] for a, s in fake.argvs if s and ".token.tmp" in a[-1]][0]
+    d = tmp_path / "phone"
+    d.mkdir()
+    tmp = d / ".token.tmp"
+    tmp.write_text("stale")
+    os.chmod(tmp, 0o644)
+    r = subprocess.run(["sh", "-c", cmd.replace(DIR, str(d))], input=b"tok-123",
+                       capture_output=True, timeout=10)
+    assert r.returncode == 0, r.stderr
+    assert tmp.read_bytes() == b"tok-123"
+    assert oct(os.stat(tmp).st_mode & 0o777) == "0o600"
