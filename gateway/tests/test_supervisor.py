@@ -519,6 +519,38 @@ def test_config_errors_never_echo_values(tmp_path, capsys, yaml_text):
     assert "config error" in err and "SECRET" not in err
 
 
+@pytest.mark.parametrize("yaml_text", [
+    # a value pasted where a key belongs, in each section that takes keys
+    "SECRET-123: x\nphones: []\n",
+    "watch:\n  SECRET-123: 1\nphones: []\n",
+    "phones:\n  - name: p1\n    namespace: ns\n    target: deploy/x\n"
+    "    adb_serial: h.test:7001\n    url: http://h.test:8080\n    SECRET-123: x\n",
+    "phones:\n  - SECRET-123\n",
+    "phones: SECRET-123\n",
+    "watch: SECRET-123\nphones: []\n",
+])
+def test_unknown_keys_never_echoed(tmp_path, capsys, yaml_text):
+    """Unknown keys are counted, not printed: neither the exception, its
+    traceback nor the CLI's stderr contains them."""
+    f = tmp_path / "s.yaml"
+    f.write_text(yaml_text)
+    with pytest.raises(ValueError) as exc:
+        sv.load_config(str(f))
+    assert "SECRET" not in "".join(traceback.format_exception(exc.value))
+    assert sv.main(["-c", str(f), "status"]) == 2
+    err = capsys.readouterr().err
+    assert "config error" in err and "SECRET" not in err
+
+
+def test_unknown_phone_key_reports_position_and_allowed_fields(tmp_path):
+    f = tmp_path / "s.yaml"
+    f.write_text("phones:\n  - name: p1\n    namespace: ns\n    target: deploy/x\n"
+                 "    adb_serial: h.test:7001\n    url: http://h.test:8080\n    tokn: x\n")
+    with pytest.raises(ValueError, match=r"phones\[0\]: 1 unknown field\(s\); allowed: name, "
+                                         r"namespace, target, adb_serial, url"):
+        sv.load_config(str(f))
+
+
 def test_token_from_env(tmp_path, monkeypatch):
     f = tmp_path / "s.yaml"
     f.write_text("phones: []\n")

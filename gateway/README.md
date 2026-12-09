@@ -112,13 +112,15 @@ health checks send it.  The launch script goes over stdin with `adb shell
 -T sh` (shell protocol v2, checked with `adb features` first; no PTY, so
 no SIGHUP; the remote exit code comes back), so the token is in no
 kubectl/adb argv, log line or error message, and a failed launch is an
-error at once.  Config errors name the field, never its value.
+error at once.  Config errors name the field, never its value; unknown
+keys (supervisor and gateway config) are counted, never printed.
 
 ## Tests (CI)
 
 `python -m pytest` in `gateway/` (runs in `.github/workflows/detector.yml`):
 
 * `tests/test_protocol.py`, `tests/test_pool.py`, `tests/test_supervisor.py`,
+  `tests/test_config.py`,
   `tests/test_alerts.py`, `tests/test_frigate_sim.py` – unit.
 * `tests/test_e2e.py` – Frigate-like client (`tools/frigate_sim.py`) → gateway
   → fake phones: 1000 requests with no error; a phone killed (connection

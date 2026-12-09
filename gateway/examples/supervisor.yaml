@@ -1,10 +1,10 @@
-# Example supervisor config.  Host names, namespaces and pod targets below
-# are placeholders: the real values live in the (private) deployment config.
+# Example supervisor config.  Host names, ports, namespaces and pod targets
+# below are placeholders: the real values live in the (private) deployment config.
 # In the cluster kubectl runs with a ServiceAccount allowed to `exec` into the
 # adb pods; from a workstation e.g. kubectl: [ssh, <admin-host>, kubectl].
 kubectl: [kubectl]
 remote_dir: /data/local/tmp/cat-npu   # must be this directory or below it (authorised path)
-port: 18080
+port: 8080                            # example value; the deployment config sets its own
 model_file: yolov8n_w8a8_v75.bin
 # Only tuning options, as option/value pairs: --graph --perf --threads
 # --score-threshold --iou --classes --log-max-mb --log-level --cpus

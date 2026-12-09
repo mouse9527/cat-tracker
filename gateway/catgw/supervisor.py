@@ -99,8 +99,16 @@ def load_config(path: str) -> SupervisorConfig:
             raise ValueError(f"{path}: invalid YAML{where}") from None
     if not isinstance(d, dict):
         raise ValueError(f"{path}: expected a mapping at the top level")
-    phones = [_phone_config(i, p) for i, p in enumerate(d.pop("phones", None) or [])]
-    watch = WatchConfig(**(d.pop("watch", None) or {}))
+    _check_keys("top level", d, _fields(SupervisorConfig))
+    raw_phones = d.pop("phones", None) or []
+    if not isinstance(raw_phones, list):
+        raise ValueError("phones must be a list")
+    phones = [_phone_config(i, p) for i, p in enumerate(raw_phones)]
+    raw_watch = d.pop("watch", None) or {}
+    if not isinstance(raw_watch, dict):
+        raise ValueError("watch must be a mapping")
+    _check_keys("watch", raw_watch, _fields(WatchConfig))
+    watch = WatchConfig(**raw_watch)
     cfg = SupervisorConfig(phones=phones, watch=watch, **d)
     if os.environ.get("BARK_URL"):
         cfg.bark_url = os.environ["BARK_URL"]
@@ -113,18 +121,29 @@ def load_config(path: str) -> SupervisorConfig:
 PHONE_FIELDS = ("name", "namespace", "target", "adb_serial", "url")
 
 
+def _fields(cls: Any) -> tuple[str, ...]:
+    return tuple(cls.__dataclass_fields__)  # type: ignore[attr-defined]
+
+
+def _check_keys(where: str, data: dict, allowed: tuple[str, ...]) -> None:
+    """Unknown keys are reported by position only, with the allowed names:
+    a key is configured text too, and a value pasted one line off (e.g. a
+    token as a key) must not reach stderr, a log or a traceback."""
+    unknown = sum(1 for k in data if k not in allowed)
+    if unknown:
+        raise ValueError(f"{where}: {unknown} unknown field(s); allowed: {', '.join(allowed)}")
+
+
 def _phone_config(i: int, p: Any) -> PhoneConfig:
     """Every phone needs all of PHONE_FIELDS (no built-in host names or
     namespaces: they come from the deployment config).  Errors name the
     field, never its value."""
     if not isinstance(p, dict):
         raise ValueError(f"phones[{i}] must be a mapping")
+    _check_keys(f"phones[{i}]", p, PHONE_FIELDS)
     for k in PHONE_FIELDS:
         if not isinstance(p.get(k), str) or not p[k]:
             raise ValueError(f"phones[{i}].{k} is required (non-empty string)")
-    unknown = sorted(set(p) - set(PHONE_FIELDS))
-    if unknown:
-        raise ValueError(f"phones[{i}]: unknown field(s) {', '.join(map(str, unknown))}")
     return PhoneConfig(**p)
 
 

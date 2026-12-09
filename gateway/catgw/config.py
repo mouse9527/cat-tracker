@@ -67,11 +67,15 @@ class Config:
 
 
 def _build(cls, data: dict[str, Any] | None):
+    if data is not None and not isinstance(data, dict):
+        raise ValueError(f"{cls.__name__}: expected a mapping")
     data = dict(data or {})
-    known = {f for f in cls.__dataclass_fields__}  # type: ignore[attr-defined]
-    unknown = set(data) - known
+    known = tuple(cls.__dataclass_fields__)  # type: ignore[attr-defined]
+    # Count unknown keys, never print them: a key is configured text too and
+    # may be a misplaced secret (e.g. a token pasted as a key).
+    unknown = sum(1 for k in data if k not in known)
     if unknown:
-        raise ValueError(f"unknown {cls.__name__} keys: {sorted(unknown)}")
+        raise ValueError(f"{cls.__name__}: {unknown} unknown key(s); allowed: {', '.join(known)}")
     return cls(**data)
 
 

@@ -1,5 +1,6 @@
-# Example gateway config (the k8s ConfigMap will look like this; manifests
-# are owned by the ops task).  Secrets via env: BARK_URL, CAT_NPU_TOKEN.
+# Example gateway config (the k8s ConfigMap will look like this).  Phone
+# host names and ports are placeholders; real values live in the deployment
+# config.  Secrets via env: BARK_URL, CAT_NPU_TOKEN.
 listen: tcp://0.0.0.0:5555     # Frigate: detectors.<name>.endpoint: tcp://<gateway-svc>:5555
 http_port: 9100                # /metrics /livez /readyz /status
 model_width: 640
