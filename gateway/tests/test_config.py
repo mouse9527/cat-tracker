@@ -33,3 +33,14 @@ def test_example_config_loads():
     cfg = config_mod.load(os.path.join(here, "..", "examples", "gateway.yaml"))
     assert [b.name for b in cfg.backends] == ["phone-a", "phone-b"]
     assert cfg.backends[0].url == "http://phone-a.example:8080"
+
+
+@pytest.mark.parametrize("value", ["", False, 0, {}])
+def test_backends_wrong_type_is_an_error(value):
+    with pytest.raises(ValueError, match="backends must be a list"):
+        config_mod.from_dict({"backends": value})
+
+
+def test_backends_absent_or_null_means_none():
+    assert config_mod.from_dict({}).backends == []
+    assert config_mod.from_dict({"backends": None}).backends == []

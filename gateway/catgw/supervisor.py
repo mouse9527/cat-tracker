@@ -100,11 +100,17 @@ def load_config(path: str) -> SupervisorConfig:
     if not isinstance(d, dict):
         raise ValueError(f"{path}: expected a mapping at the top level")
     _check_keys("top level", d, _fields(SupervisorConfig))
-    raw_phones = d.pop("phones", None) or []
+    # Absent or empty (`phones:`) means none; any other non-list - "", false,
+    # 0, a mapping - is a config error rather than silently "no phones".
+    raw_phones = d.pop("phones", None)
+    if raw_phones is None:
+        raw_phones = []
     if not isinstance(raw_phones, list):
         raise ValueError("phones must be a list")
     phones = [_phone_config(i, p) for i, p in enumerate(raw_phones)]
-    raw_watch = d.pop("watch", None) or {}
+    raw_watch = d.pop("watch", None)
+    if raw_watch is None:
+        raw_watch = {}
     if not isinstance(raw_watch, dict):
         raise ValueError("watch must be a mapping")
     _check_keys("watch", raw_watch, _fields(WatchConfig))

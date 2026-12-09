@@ -81,7 +81,12 @@ def _build(cls, data: dict[str, Any] | None):
 
 def from_dict(d: dict[str, Any]) -> Config:
     d = dict(d or {})
-    backends = [_build(BackendConfig, b) for b in d.pop("backends", []) or []]
+    raw_backends = d.pop("backends", None)
+    if raw_backends is None:
+        raw_backends = []
+    if not isinstance(raw_backends, list):
+        raise ValueError("backends must be a list")
+    backends = [_build(BackendConfig, b) for b in raw_backends]
     cpu = _build(CpuFallbackConfig, d.pop("cpu_fallback", None))
     breaker = _build(BreakerConfig, d.pop("breaker", None))
     alerts = _build(AlertConfig, d.pop("alerts", None))

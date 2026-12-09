@@ -542,6 +542,31 @@ def test_unknown_keys_never_echoed(tmp_path, capsys, yaml_text):
     assert "config error" in err and "SECRET" not in err
 
 
+@pytest.mark.parametrize("yaml_text, what", [
+    ("phones: ''\n", "phones must be a list"),
+    ("phones: false\n", "phones must be a list"),
+    ("phones: 0\n", "phones must be a list"),
+    ("phones: {}\n", "phones must be a list"),
+    ("watch: 0\nphones: []\n", "watch must be a mapping"),
+    ("watch: ''\nphones: []\n", "watch must be a mapping"),
+    ("watch: []\nphones: []\n", "watch must be a mapping"),
+])
+def test_wrong_type_is_a_config_error_not_empty(tmp_path, yaml_text, what):
+    """A falsy value of the wrong type (e.g. a mis-indented list) is reported,
+    not silently treated as "no phones" / default watch settings."""
+    f = tmp_path / "s.yaml"
+    f.write_text(yaml_text)
+    with pytest.raises(ValueError, match=what):
+        sv.load_config(str(f))
+
+
+def test_absent_or_null_sections_mean_empty(tmp_path):
+    f = tmp_path / "s.yaml"
+    f.write_text("phones:\nwatch:\n")
+    c = sv.load_config(str(f))
+    assert c.phones == [] and c.watch == sv.WatchConfig()
+
+
 def test_unknown_phone_key_reports_position_and_allowed_fields(tmp_path):
     f = tmp_path / "s.yaml"
     f.write_text("phones:\n  - name: p1\n    namespace: ns\n    target: deploy/x\n"
