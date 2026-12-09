@@ -47,7 +47,8 @@ BINARY = "cat-npu-server"
 # 8 Gen 3).  The skel is loaded by the DSP via ADSP_LIBRARY_PATH: without it
 # the server starts and then fails, so it counts as required like the rest.
 RUNTIME_LIBS = ("libQnnHtp.so", "libQnnSystem.so", "libQnnHtpV75Stub.so", "libQnnHtpV75Skel.so")
-SAFE_NAME = re.compile(r"^[A-Za-z0-9._-]+$")
+# Use with fullmatch: `$` alone would let a trailing newline through.
+SAFE_NAME = re.compile(r"[A-Za-z0-9._-]+")
 # The only phone directory the supervisor may write to.
 AUTHORIZED_DIR = "/data/local/tmp/cat-npu"
 # Options `server_args` may set, each followed by exactly one value.  Paths
@@ -168,24 +169,28 @@ def _phone_config(i: int, p: Any) -> PhoneConfig:
 
 
 def validate(cfg: SupervisorConfig) -> None:
-    d = cfg.remote_dir.rstrip("/")
-    parts = d.split("/")
-    # Every component below the authorised directory is a plain name
-    # ([A-Za-z0-9._-]): adb joins its arguments into a remote shell command
-    # line, so the fixed-entry commands carry the path unquoted and it must
-    # mean the same to the phone's shell as to an exec allowlist.
-    below = d[len(AUTHORIZED_DIR) + 1:].split("/") if d != AUTHORIZED_DIR else []
-    if ".." in parts or "." in parts or "//" in cfg.remote_dir or not (
-            d == AUTHORIZED_DIR or d.startswith(AUTHORIZED_DIR + "/")) or not all(
-            SAFE_NAME.match(c) for c in below):
-        raise ValueError(f"remote_dir must be {AUTHORIZED_DIR} or a directory below it "
-                         "(no '.', '..' or '//'; names only of A-Z a-z 0-9 . _ -)")
-    cfg.remote_dir = d
-    if not SAFE_NAME.match(cfg.model_file):
-        raise ValueError("model_file must be a plain file name")
-    validate_server_args(cfg.server_args)
     if not isinstance(cfg.fixed_entry, bool):
         raise ValueError("fixed_entry must be true or false")
+    d = cfg.remote_dir.rstrip("/")
+    parts = d.split("/")
+    if ".." in parts or "." in parts or "//" in cfg.remote_dir or not (
+            d == AUTHORIZED_DIR or d.startswith(AUTHORIZED_DIR + "/")):
+        raise ValueError(f"remote_dir must be {AUTHORIZED_DIR} or a directory below it "
+                         "(no '.', '..' or '//')")
+    # Fixed entry: every component below the authorised directory is a plain
+    # name ([A-Za-z0-9._-], whole string - no trailing newline either): adb
+    # joins its arguments into a remote shell command line, so the
+    # fixed-entry commands carry the path unquoted and it must mean the same
+    # to the phone's shell as to an exec allowlist.  The default mode quotes
+    # every remote path itself and keeps accepting other names.
+    below = d[len(AUTHORIZED_DIR) + 1:].split("/") if d != AUTHORIZED_DIR else []
+    if cfg.fixed_entry and not all(SAFE_NAME.fullmatch(c) for c in below):
+        raise ValueError(f"with fixed_entry, remote_dir below {AUTHORIZED_DIR} may only use "
+                         "names of A-Z a-z 0-9 . _ -")
+    cfg.remote_dir = d
+    if not SAFE_NAME.fullmatch(cfg.model_file):
+        raise ValueError("model_file must be a plain file name")
+    validate_server_args(cfg.server_args)
     if cfg.fixed_entry and cfg.bundle_dir:
         raise ValueError("bundle_dir can not be used with fixed_entry: watch only runs "
                          f"{CTL_SCRIPT} and never pushes files; redeploy with `deploy`")
@@ -439,7 +444,7 @@ class Phone:
                                      f"or {CTL_SCRIPT} not deployed?): {tail!r}"))
 
     def path(self, name: str) -> str:
-        if not SAFE_NAME.match(name):
+        if not SAFE_NAME.fullmatch(name):
             raise ValueError(f"unsafe remote file name {name!r}")
         return f"{self.dir}/{name}"
 
@@ -680,7 +685,7 @@ def bundle_files(cfg: SupervisorConfig, bundle: str, model: str | None) -> dict[
     files = {}
     for name in sorted(os.listdir(bundle)):
         p = os.path.join(bundle, name)
-        if os.path.isfile(p) and SAFE_NAME.match(name):
+        if os.path.isfile(p) and SAFE_NAME.fullmatch(name):
             files[name] = p
     missing = [n for n in (BINARY, *RUNTIME_LIBS) if n not in files]
     if model:

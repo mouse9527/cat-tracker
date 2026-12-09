@@ -147,10 +147,11 @@ pin down command by command:
   is set and read back on every `deploy`, also when the content is already
   up to date.  The token is in no argv, script or log line; `ctl.sh start`
   reads it into the service's environment.
-* `remote_dir` below `/data/local/tmp/cat-npu` may only use plain names
-  (`A-Z a-z 0-9 . _ -`): adb joins its arguments into one remote shell
-  line, so the path in the commands below must mean the same to the phone's
-  shell as to an allowlist.
+* With `fixed_entry`, `remote_dir` below `/data/local/tmp/cat-npu` may
+  only use plain names (`A-Z a-z 0-9 . _ -`, no trailing newline): adb joins
+  its arguments into one remote shell line, so the path in the commands
+  below must mean the same to the phone's shell as to an allowlist.  (The
+  default mode quotes every remote path and accepts other names as before.)
 * Every other command – everything `watch` does, and `start`, `stop`,
   `restart`, `status`, `logs` – is one of five fixed execs, without stdin
   or tty and without any variable argument (no pid):

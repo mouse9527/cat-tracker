@@ -134,22 +134,48 @@ def test_remote_dir_restricted_to_authorised_dir(tmp_path, remote_dir):
         sv.Phone(cfg(remote_dir=remote_dir), cfg().phones[0])
 
 
-@pytest.mark.parametrize("remote_dir", [
+UNSAFE_DIRS = [
     "/data/local/tmp/cat-npu/a b",   # adb joins its args into a remote shell line:
     "/data/local/tmp/cat-npu/a;id",  # only plain names may follow the authorised dir
     "/data/local/tmp/cat-npu/$(id)",
     "/data/local/tmp/cat-npu/x'y",
     "/data/local/tmp/cat-npu/v2/*",
     "/data/local/tmp/cat-npu/a\tb",
-])
-def test_remote_dir_components_are_plain_names(tmp_path, remote_dir):
+    "/data/local/tmp/cat-npu/a\n",   # a trailing newline is not a plain name either
+    "/data/local/tmp/cat-npu/a\n/",
+    "/data/local/tmp/cat-npu/a\nb",
+]
+
+
+@pytest.mark.parametrize("remote_dir", UNSAFE_DIRS)
+def test_fixed_entry_remote_dir_components_are_plain_names(tmp_path, remote_dir):
+    f = tmp_path / "s.yaml"
+    f.write_text(f"fixed_entry: true\nremote_dir: {json.dumps(remote_dir)}\nphones: []\n")
+    with pytest.raises(ValueError, match="may only use names"):
+        sv.load_config(str(f))
+    with pytest.raises(ValueError):
+        sv.Phone(cfg(remote_dir=remote_dir, fixed_entry=True), cfg().phones[0])
+
+
+@pytest.mark.parametrize("remote_dir", UNSAFE_DIRS)
+def test_default_mode_keeps_accepting_quoted_dirs(tmp_path, remote_dir):
+    """The default mode quotes every remote path itself: existing configs
+    with such a directory still load, and the path stays one quoted word."""
     f = tmp_path / "s.yaml"
     f.write_text(f"remote_dir: {json.dumps(remote_dir)}\nphones: []\n")
-    with pytest.raises(ValueError, match="names only"):
-        sv.load_config(str(f))
-    for fixed in (False, True):
-        with pytest.raises(ValueError):
-            sv.Phone(cfg(remote_dir=remote_dir, fixed_entry=fixed), cfg().phones[0])
+    assert sv.load_config(str(f)).remote_dir == remote_dir.rstrip("/")
+    c = cfg(remote_dir=remote_dir)
+    p = sv.Phone(c, c.phones[0])
+    assert shlex.quote(p.path("server.pid")) in p._pid_check_script()
+
+
+@pytest.mark.parametrize("name", ["model.bin\n", "a b", "../x", ""])
+def test_plain_file_names_are_whole_matches(name):
+    with pytest.raises(ValueError):
+        sv.validate(cfg(model_file=name))
+    p = sv.Phone(cfg(), cfg().phones[0])
+    with pytest.raises(ValueError):
+        p.path(name)
 
 
 @pytest.mark.parametrize("remote_dir", ["/data/local/tmp/cat-npu", "/data/local/tmp/cat-npu/",
@@ -1069,6 +1095,8 @@ def test_token_write_command_never_reuses_a_readable_file(monkeypatch, tmp_path)
     make_bundle(tmp_path / "b")
     sv.Phone(c, c.phones[0]).deploy(
         sv.bundle_files(c, str(tmp_path / "b"), str(tmp_path / "b" / "model.bin")))
+    monkeypatch.undo()                     # the fake adb only for deploy, not for `sh` below
+    assert subprocess.run != fake.run
     cmd = [a[-1] for a, s in fake.argvs if s and ".token.tmp" in a[-1]][0]
     d = tmp_path / "phone"
     d.mkdir()
