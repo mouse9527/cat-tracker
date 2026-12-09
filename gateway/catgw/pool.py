@@ -5,8 +5,8 @@ Routing cost (lower wins) for each healthy backend:
     max(latency, timeout_ms * FAST_FRACTION) * (1 + inflight) * (1 + 5 * error_rate) / weight
 latency = smoothed latency of recent successes (ewma), or 0 if unknown/stale.
 
-Intent: weight is the preference (phone-a 1.0 > phone-b 0.4, because another adb client
-also uses phone-b - maintainer decision 2026-12-08); breakers handle dead phones;
+Intent: weight is the preference (e.g. phone-a 1.0 > phone-b 0.4 when phone-b
+is shared with other workloads); breakers handle dead phones;
 latency only matters once a phone gets genuinely slow, and in-flight load
 spreads overflow.  Hence:
   * Latency below half the attempt timeout (40 ms of 80) counts as "fast

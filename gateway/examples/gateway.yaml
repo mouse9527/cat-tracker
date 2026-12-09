@@ -1,5 +1,6 @@
-# Example gateway config (the k8s ConfigMap will look like this; manifests
-# are owned by the ops task).  Secrets via env: BARK_URL, CAT_NPU_TOKEN.
+# Example gateway config (the k8s ConfigMap will look like this).  Phone
+# host names and ports are placeholders; real values live in the deployment
+# config.  Secrets via env: BARK_URL, CAT_NPU_TOKEN.
 listen: tcp://0.0.0.0:5555     # Frigate: detectors.<name>.endpoint: tcp://<gateway-svc>:5555
 http_port: 9100                # /metrics /livez /readyz /status
 model_width: 640
@@ -8,18 +9,18 @@ budget_ms: 180                 # < Frigate request_timeout_ms (200)
 workers: 8
 
 backends:
-  - name: phone-a               # idle phone: preferred
+  - name: phone-a              # idle phone: preferred
     url: http://phone-a.example:8080
     weight: 1.0
     timeout_ms: 80
     max_inflight: 2
-  - name: phone-b                # shared with another adb client: lower weight
+  - name: phone-b              # shared with other workloads: lower weight
     url: http://phone-b.example:8080
     weight: 0.4
     timeout_ms: 80
     max_inflight: 2
 
-cpu_fallback:                  # lower priority (maintainer 2026-12-08); interface only for now
+cpu_fallback:                  # lower priority than the phones; interface only for now
   enabled: false
   model_path: /models/yolov8n.onnx
   threads: 4

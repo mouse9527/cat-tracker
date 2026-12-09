@@ -142,7 +142,7 @@ def test_least_inflight_spreads_load():
 
 
 def test_near_zero_latency_does_not_override_weight():
-    """Regression (task): a backend measured at ~0 ms (loopback / coarse
+    """Regression: a backend measured at ~0 ms (loopback / coarse
     clock) used to win against an unmeasured higher-weight one forever."""
     a, b = Stub("phone-a"), Stub("phone-b")
     pool = make_pool([a, b], [1.0, 0.4])
@@ -151,7 +151,7 @@ def test_near_zero_latency_does_not_override_weight():
 
 
 def test_recovered_backend_takes_traffic_back():
-    """Regression (task): after open -> half_open -> closed the preferred
+    """Regression: after open -> half_open -> closed the preferred
     phone must get traffic again, even if it was slower before the outage."""
     a, b = Stub("phone-a", fail=True), Stub("phone-b")
     pool = make_pool([a, b], [1.0, 0.4], failure_threshold=2, open_seconds=0.0,
@@ -172,7 +172,7 @@ def test_recovered_backend_takes_traffic_back():
 
 
 def test_jitter_below_half_timeout_keeps_preferred_phone():
-    """Regression (task, a build PC): phone-a ~43 ms vs phone-b ~20 ms on a slow
+    """Regression: phone-a ~43 ms vs phone-b ~20 ms on a slow
     loopback flipped routing to phone-b.  Both are 'fast enough' (< 40 ms of an
     80 ms timeout band), so weight decides - even with one request in flight."""
     a, b = Stub("phone-a"), Stub("phone-b")

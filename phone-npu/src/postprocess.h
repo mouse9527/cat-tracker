@@ -1,6 +1,6 @@
 // YOLOv8 post-processing for the phone service.
 //
-// Input: the two raw model outputs of the task export
+// Input: the two raw model outputs of the split YOLOv8 export
 //   boxes  [1, 4, N]   xywh (centre, pixels of the model input)
 //   scores [1, C, N]   per-class probabilities (sigmoid already applied)
 // either quantized (uint8 / uint16, QNN scale-offset) or float32. The

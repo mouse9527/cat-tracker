@@ -90,7 +90,9 @@ Container: `gateway/Dockerfile` (same image runs the supervisor:
 ## Supervisor
 
 `python -m catgw.supervisor -c supervisor.yaml {deploy,start,stop,restart,status,logs,watch}`
-drives the phones through `kubectl -n <namespace> exec -i <target> -- adb -s <serial> …`.
+drives the phones through `kubectl -n <namespace> exec -i <target> -- adb -s <serial> …`
+(per phone `namespace`, `target`, `adb_serial` and `url` in the config; see
+`examples/supervisor.yaml` – all host names there are placeholders).
 `watch` polls `/healthz` every 10 s; after 3 failures (and at most once per
 60 s) it redeploys missing files (if `bundle_dir` is set), restarts the
 service and sends a Bark alert.  "Missing" covers everything the service
@@ -110,13 +112,15 @@ health checks send it.  The launch script goes over stdin with `adb shell
 -T sh` (shell protocol v2, checked with `adb features` first; no PTY, so
 no SIGHUP; the remote exit code comes back), so the token is in no
 kubectl/adb argv, log line or error message, and a failed launch is an
-error at once.  Config errors name the field, never its value.
+error at once.  Config errors name the field, never its value; unknown
+keys (supervisor and gateway config) are counted, never printed.
 
 ## Tests (CI)
 
 `python -m pytest` in `gateway/` (runs in `.github/workflows/detector.yml`):
 
 * `tests/test_protocol.py`, `tests/test_pool.py`, `tests/test_supervisor.py`,
+  `tests/test_config.py`,
   `tests/test_alerts.py`, `tests/test_frigate_sim.py` – unit.
 * `tests/test_e2e.py` – Frigate-like client (`tools/frigate_sim.py`) → gateway
   → fake phones: 1000 requests with no error; a phone killed (connection
@@ -137,27 +141,26 @@ real model finds nothing in noise, so never combine random input with
 cat.jpg` (or `.npy` / raw `.rgb` at the model size; JPEG/PNG needs
 `pip install pillow`): one camera frame in which the model is known to
 find a cat (class 15).  It is letterboxed to the model size like Frigate's
-input.  The frame is home-camera footage: keep it on the machine running
+input.  The frame is private camera footage: keep it on the machine running
 the sim or in the private repo / task attachments, never upload it
 anywhere else.  Check it once first – `frigate_sim.py --image cat.jpg -n 20
 --expect-class 15` against a single healthy phone must pass – so later
 failures mean the path, not the frame.
 
-## On-device acceptance (not yet run – needs the task model)
+## On-device acceptance
 
-Window: check `kubectl -n <namespace> logs <target> --since=30m` for
-another adb client lease activity first; record `RESTARTS` of `<namespace>/adb-*` before
-and after.
+Before starting, make sure nothing else is using the phones' adb
+connections, and record the restart count of the adb pods before and after.
 
 1. Deploy + start on phone-a (supervisor `deploy`, `start`); record
    `/healthz` (`infer_ms`, temperatures, `wakefulness`).
-2. Screen off 30 min (charging): run a gateway in a `dev` namespace temp pod
+2. Screen off 30 min (charging): run a gateway in a temporary pod
    (or locally against the phone URL) and
    `frigate_sim.py --image cat.jpg --expect-class 15 --duration-s 1800
    --interval-ms 200 --json screen-off.json`;
    pass = process alive, p95 ≤ 2× the first minute's, no gap > 3 s of
    failed replies.  If the process freezes, `dumpsys deviceidle whitelist`
-   / `svc power stayon` may be used (record in the task first).
+   / `svc power stayon` may be used (write it down first).
 3. adb disconnected 10 min: after start, `adb disconnect` from the pod (and
    restart its adb server), keep the sim running; same pass criteria.
 4. Reboot: power-cycle once, time from reboot to `watch` restarting the
@@ -175,4 +178,4 @@ and after.
 7. 1000-request protocol run: `frigate_sim.py --image cat.jpg
    --expect-class 15 -n 1000`; pass = `passed: true` (no timeout, no
    protocol error, no reply without the cat).
-8. Throughout: `<namespace>/adb-*` restarts unchanged, another adb client logs clean.
+8. Throughout: adb pod restarts unchanged, other adb users unaffected.

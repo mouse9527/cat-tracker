@@ -1,8 +1,9 @@
 """Phone service supervisor: deploy / start / stop / watch cat-npu-server on
-the phones through the adb connections that the `<namespace>/adb-*` pods already
-hold (`kubectl exec ... -- adb -s <serial> ...`).
+the phones through the adb connections that existing adb pods already hold
+(`kubectl -n <namespace> exec <target> -- adb -s <serial> ...`; namespace,
+target, serial and URL of every phone come from the config file).
 
-Scope (maintainer authorisation, task decisions 4/5/7): files only under
+Scope: files only under
 /data/local/tmp/cat-npu/, shell user, and only this service's own process is
 ever signalled - identified by its pidfile AND /proc/<pid>/exe pointing at our
 binary.  No su, no settings, no pkill by name.
@@ -40,7 +41,7 @@ BINARY = "cat-npu-server"
 # the server starts and then fails, so it counts as required like the rest.
 RUNTIME_LIBS = ("libQnnHtp.so", "libQnnSystem.so", "libQnnHtpV75Stub.so", "libQnnHtpV75Skel.so")
 SAFE_NAME = re.compile(r"^[A-Za-z0-9._-]+$")
-# The only phone directory the maintainer authorised (task decision 4).
+# The only phone directory the supervisor may write to.
 AUTHORIZED_DIR = "/data/local/tmp/cat-npu"
 # Options `server_args` may set, each followed by exactly one value.  Paths
 # (--model, --log, --pidfile, --backend-lib, --system-lib), --port, --token,
@@ -55,10 +56,10 @@ SERVER_ARGS_ALLOWED = frozenset({
 @dataclass
 class PhoneConfig:
     name: str
+    namespace: str              # k8s namespace of the adb pod (no default: set it per phone)
     target: str                 # e.g. deploy/adb-phone-a
     adb_serial: str             # e.g. phone-a.example:7001
     url: str                    # e.g. http://phone-a.example:8080
-    namespace: str = "phones"
 
 
 @dataclass
@@ -98,8 +99,22 @@ def load_config(path: str) -> SupervisorConfig:
             raise ValueError(f"{path}: invalid YAML{where}") from None
     if not isinstance(d, dict):
         raise ValueError(f"{path}: expected a mapping at the top level")
-    phones = [PhoneConfig(**p) for p in d.pop("phones", [])]
-    watch = WatchConfig(**(d.pop("watch", None) or {}))
+    _check_keys("top level", d, _fields(SupervisorConfig))
+    # Absent or empty (`phones:`) means none; any other non-list - "", false,
+    # 0, a mapping - is a config error rather than silently "no phones".
+    raw_phones = d.pop("phones", None)
+    if raw_phones is None:
+        raw_phones = []
+    if not isinstance(raw_phones, list):
+        raise ValueError("phones must be a list")
+    phones = [_phone_config(i, p) for i, p in enumerate(raw_phones)]
+    raw_watch = d.pop("watch", None)
+    if raw_watch is None:
+        raw_watch = {}
+    if not isinstance(raw_watch, dict):
+        raise ValueError("watch must be a mapping")
+    _check_keys("watch", raw_watch, _fields(WatchConfig))
+    watch = WatchConfig(**raw_watch)
     cfg = SupervisorConfig(phones=phones, watch=watch, **d)
     if os.environ.get("BARK_URL"):
         cfg.bark_url = os.environ["BARK_URL"]
@@ -107,6 +122,35 @@ def load_config(path: str) -> SupervisorConfig:
         cfg.token = os.environ["CAT_NPU_TOKEN"]
     validate(cfg)
     return cfg
+
+
+PHONE_FIELDS = ("name", "namespace", "target", "adb_serial", "url")
+
+
+def _fields(cls: Any) -> tuple[str, ...]:
+    return tuple(cls.__dataclass_fields__)  # type: ignore[attr-defined]
+
+
+def _check_keys(where: str, data: dict, allowed: tuple[str, ...]) -> None:
+    """Unknown keys are reported by position only, with the allowed names:
+    a key is configured text too, and a value pasted one line off (e.g. a
+    token as a key) must not reach stderr, a log or a traceback."""
+    unknown = sum(1 for k in data if k not in allowed)
+    if unknown:
+        raise ValueError(f"{where}: {unknown} unknown field(s); allowed: {', '.join(allowed)}")
+
+
+def _phone_config(i: int, p: Any) -> PhoneConfig:
+    """Every phone needs all of PHONE_FIELDS (no built-in host names or
+    namespaces: they come from the deployment config).  Errors name the
+    field, never its value."""
+    if not isinstance(p, dict):
+        raise ValueError(f"phones[{i}] must be a mapping")
+    _check_keys(f"phones[{i}]", p, PHONE_FIELDS)
+    for k in PHONE_FIELDS:
+        if not isinstance(p.get(k), str) or not p[k]:
+            raise ValueError(f"phones[{i}].{k} is required (non-empty string)")
+    return PhoneConfig(**p)
 
 
 def validate(cfg: SupervisorConfig) -> None:
@@ -189,7 +233,7 @@ class Phone:
         SIGHUP when the connection ends; stdin is closed on its own while the
         remote sh runs to the end; and adb (and kubectl exec) return the
         remote exit code.  `adb exec-in` has none of that - on both phones
-        `exit 7` through it returned 0 and no output (task R3) - so it is
+        `exit 7` through it returned 0 and no output - so it is
         not used for anything whose outcome matters.
         """
         self._require_shell_v2()

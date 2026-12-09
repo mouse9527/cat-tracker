@@ -1,9 +1,9 @@
-# phone-npu: resident YOLOv8 service on the Snapdragon 8 Gen 3 NPU
+# phone-npu: resident YOLOv8 service on a Snapdragon 8 Gen 3 phone NPU
 
 `cat-npu-server` loads an HTP v75 context binary once (QNN C API) and serves
 detections over HTTP.  It runs as the adb **shell** user from
-`/data/local/tmp/cat-npu/`: no root, no app, no system settings (task
-decision 1 = A).  The gateway (`../gateway`) is its only client.
+`/data/local/tmp/cat-npu/`: no root, no app, no system settings.  The
+gateway (`../gateway`) is its only client.
 
 ## API
 
@@ -17,7 +17,7 @@ Post-processing on the phone (so only ~500 bytes go back over Wi-Fi):
 dequantize (QNN `real = scale * (q + offset)`), best class per anchor,
 score threshold (default 0.4, as Frigate), class-agnostic NMS (IoU 0.4, as
 Frigate), top 20.  Class ids are COCO-80 (`cat` = 15), so Frigate must use an
-80-class labelmap.  Accepted model outputs: the task split `boxes [1,4,8400]`
+80-class labelmap.  Accepted model outputs: the split export `boxes [1,4,8400]`
 + `scores [1,80,8400]` (uint8/uint16/float, either layout) or the original
 single `[1,84,8400]`.
 
@@ -60,7 +60,7 @@ hang-ups and `adb disconnect` do not reach it.  SIGTERM stops it cleanly.
   ```
 
 The model is **not** in the bundle: the w8a8 HTP v75 context binary comes
-from the ops task task (re-calibrated on home frames, kept on a private PVC).
+separately (calibrated on private data, not published).
 
 ## Deploy / run (supervisor)
 

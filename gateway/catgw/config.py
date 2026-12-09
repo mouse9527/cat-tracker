@@ -24,7 +24,7 @@ class CpuFallbackConfig:
     model_path: str = ""
     threads: int = 4
     # Only try the CPU when at least this much of the budget is left
-    # (fp32 4 threads measured ~88 ms on an ARM64 SBC in task).
+    # (fp32 with 4 threads measured ~88 ms on an ARM64 SBC).
     min_budget_ms: int = 100
 
 
@@ -67,17 +67,26 @@ class Config:
 
 
 def _build(cls, data: dict[str, Any] | None):
+    if data is not None and not isinstance(data, dict):
+        raise ValueError(f"{cls.__name__}: expected a mapping")
     data = dict(data or {})
-    known = {f for f in cls.__dataclass_fields__}  # type: ignore[attr-defined]
-    unknown = set(data) - known
+    known = tuple(cls.__dataclass_fields__)  # type: ignore[attr-defined]
+    # Count unknown keys, never print them: a key is configured text too and
+    # may be a misplaced secret (e.g. a token pasted as a key).
+    unknown = sum(1 for k in data if k not in known)
     if unknown:
-        raise ValueError(f"unknown {cls.__name__} keys: {sorted(unknown)}")
+        raise ValueError(f"{cls.__name__}: {unknown} unknown key(s); allowed: {', '.join(known)}")
     return cls(**data)
 
 
 def from_dict(d: dict[str, Any]) -> Config:
     d = dict(d or {})
-    backends = [_build(BackendConfig, b) for b in d.pop("backends", []) or []]
+    raw_backends = d.pop("backends", None)
+    if raw_backends is None:
+        raw_backends = []
+    if not isinstance(raw_backends, list):
+        raise ValueError("backends must be a list")
+    backends = [_build(BackendConfig, b) for b in raw_backends]
     cpu = _build(CpuFallbackConfig, d.pop("cpu_fallback", None))
     breaker = _build(BreakerConfig, d.pop("breaker", None))
     alerts = _build(AlertConfig, d.pop("alerts", None))
