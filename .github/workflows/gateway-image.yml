@@ -1,0 +1,144 @@
+name: gateway image
+
+# Builds gateway/Dockerfile (the same image runs the gateway and the
+# supervisor) for linux/amd64 and linux/arm64.
+#   pull_request              build + smoke test, never pushes
+#   push to main              build + smoke test + push to GHCR
+#   workflow_dispatch on main build + smoke test + push to GHCR
+#   workflow_dispatch elsewhere: build + smoke test only
+# Tags: sha-<short sha>, <full sha>, main.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "gateway/**"
+      - ".github/workflows/gateway-image.yml"
+  pull_request:
+    paths:
+      - "gateway/**"
+      - ".github/workflows/gateway-image.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: gateway-image-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  IMAGE: ghcr.io/${{ github.repository }}/gateway
+  PUSH: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
+
+jobs:
+  image:
+    name: build, smoke test, push
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3.7.0
+        with:
+          platforms: arm64
+
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+
+      - name: Image metadata
+        id: meta
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5.10.0
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=sha,prefix=sha-,format=short
+            type=sha,prefix=,format=long
+            type=raw,value=main,enable=${{ github.ref == 'refs/heads/main' }}
+
+      - name: Build amd64 image for the smoke test
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: gateway
+          platforms: linux/amd64
+          load: true
+          tags: catgw:smoke
+          cache-from: type=gha,scope=gateway-image
+          cache-to: type=gha,scope=gateway-image,mode=max
+
+      - name: Smoke test - CLIs start
+        run: |
+          set -euo pipefail
+          docker run --rm catgw:smoke --help
+          docker run --rm --entrypoint python catgw:smoke -m catgw.supervisor --help
+          docker run --rm --entrypoint kubectl catgw:smoke version --client
+
+      - name: Smoke test - Frigate client -> gateway -> fake phone, all in the image
+        run: |
+          set -euo pipefail
+          docker network create catgw-smoke
+          docker run -d --name phone --network catgw-smoke --entrypoint python \
+            catgw:smoke tools/fake_phone.py --host 0.0.0.0 --port 18080
+          cat > smoke-gateway.yaml <<'EOF'
+          listen: tcp://0.0.0.0:5555
+          http_port: 9100
+          backends:
+            - name: phone-a
+              url: http://phone:18080
+          EOF
+          chmod 644 smoke-gateway.yaml
+          docker run -d --name gw --network catgw-smoke -p 127.0.0.1:9100:9100 \
+            -v "$PWD/smoke-gateway.yaml:/config/gateway.yaml:ro" catgw:smoke
+          for i in $(seq 50); do
+            curl -fs http://127.0.0.1:9100/readyz >/dev/null && curl -fs http://127.0.0.1:9100/livez >/dev/null && break
+            sleep 0.2
+          done
+          curl -fsS http://127.0.0.1:9100/livez
+          curl -fsS http://127.0.0.1:9100/readyz
+          docker run --rm --network catgw-smoke --entrypoint python catgw:smoke \
+            tools/frigate_sim.py --endpoint tcp://gw:5555 -n 200 --expect-class 15
+          curl -fsS http://127.0.0.1:9100/status
+
+      - name: Container logs
+        if: always()
+        run: |
+          docker logs gw 2>&1 | tail -n 100 || true
+          docker logs phone 2>&1 | tail -n 100 || true
+
+      - name: Log in to GHCR
+        if: env.PUSH == 'true'
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build amd64 + arm64 (push on main only)
+        id: build
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: gateway
+          platforms: linux/amd64,linux/arm64
+          push: ${{ env.PUSH == 'true' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=gateway-image
+          cache-to: type=gha,scope=gateway-image,mode=max
+
+      - name: Summary
+        if: env.PUSH == 'true'
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          {
+            echo "### Pushed"
+            echo
+            echo "Digest: \`${DIGEST}\`"
+            echo
+            echo "Pin: \`${IMAGE}@${DIGEST}\`"
+            echo
+            echo "Tags:"
+            echo "${TAGS}" | sed 's/^/- `/; s/$/`/'
+          } >> "$GITHUB_STEP_SUMMARY"

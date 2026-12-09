@@ -87,6 +87,14 @@ python -m catgw --config gateway/examples/gateway.yaml
 Container: `gateway/Dockerfile` (same image runs the supervisor:
 `python -m catgw.supervisor -c /config/supervisor.yaml watch`).
 
+Image: `ghcr.io/mouse9527/cat-tracker/gateway`, built by
+`.github/workflows/gateway-image.yml` for `linux/amd64` and `linux/arm64`.
+Pull requests only build and smoke-test it (CLIs start; Frigate client →
+gateway → fake phone, all inside the image); pushes to `main` that touch
+`gateway/` or the workflow, and manual runs on `main`, also push it with
+the tags `sha-<short sha>`, `<full sha>` and `main`.  Deploy by digest
+(shown in the run summary) or by SHA tag; `main` moves.
+
 ## Supervisor
 
 `python -m catgw.supervisor -c supervisor.yaml {deploy,start,stop,restart,status,logs,watch}`
