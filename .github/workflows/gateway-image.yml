@@ -1,0 +1,140 @@
+name: gateway image
+
+# Builds gateway/Dockerfile (the same image runs the gateway and the
+# supervisor) for linux/amd64 and smoke-tests it on every push / PR that
+# touches gateway/ or this file (and on manual runs).
+# Only a push to main publishes to GHCR: ghcr.io/mouse9527/cat-tracker-gateway:sha-<short sha>
+# (immutable; no latest).  Third-party actions are pinned to commit SHAs.
+
+on:
+  push:
+    paths:
+      - "gateway/**"
+      - ".github/workflows/gateway-image.yml"
+  pull_request:
+    paths:
+      - "gateway/**"
+      - ".github/workflows/gateway-image.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gateway-image-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  IMAGE: ghcr.io/mouse9527/cat-tracker-gateway
+  # Publish only from a push to main.  Manual runs build and smoke-test only,
+  # so an existing sha-<short sha> tag is never rebuilt and overwritten.
+  PUSH: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+
+jobs:
+  image:
+    name: build, smoke test, push (main only)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build (linux/amd64)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: gateway
+          platforms: linux/amd64
+          pull: true
+          load: true
+          tags: catgw:ci
+          cache-from: type=gha,scope=gateway-image
+          cache-to: type=gha,scope=gateway-image,mode=max
+
+      - name: Smoke test - CLIs, kubectl version, non-root
+        run: |
+          set -euo pipefail
+          docker run --rm catgw:ci --help
+          docker run --rm --entrypoint python catgw:ci -m catgw.supervisor --help
+          ver="$(docker run --rm --entrypoint kubectl catgw:ci version --client -o json \
+                 | python3 -c 'import json,sys; print(json.load(sys.stdin)["clientVersion"]["gitVersion"])')"
+          echo "kubectl in image: $ver"
+          case "$ver" in v1.36.*) ;; *) echo "expected kubectl v1.36.x" >&2; exit 1 ;; esac
+          user="$(docker image inspect -f '{{.Config.User}}' catgw:ci)"
+          uid="$(docker run --rm --entrypoint id catgw:ci -u)"
+          echo "image user: '$user', runtime uid: $uid"
+          if [ -z "$user" ] || [ "$uid" = "0" ]; then echo "image must not run as root" >&2; exit 1; fi
+
+      - name: Smoke test - Frigate client -> gateway -> fake phone, all in the image
+        run: |
+          set -euo pipefail
+          docker network create catgw-smoke
+          docker run -d --name phone --network catgw-smoke --entrypoint python \
+            catgw:ci tools/fake_phone.py --host 0.0.0.0 --port 18080
+          cat > smoke-gateway.yaml <<'EOF'
+          listen: tcp://0.0.0.0:5555
+          http_port: 9100
+          backends:
+            - name: phone-a
+              url: http://phone:18080
+          EOF
+          chmod 644 smoke-gateway.yaml
+          docker run -d --name gw --network catgw-smoke -p 127.0.0.1:9100:9100 \
+            -v "$PWD/smoke-gateway.yaml:/config/gateway.yaml:ro" catgw:ci
+          for i in $(seq 50); do
+            curl -fs http://127.0.0.1:9100/readyz >/dev/null && curl -fs http://127.0.0.1:9100/livez >/dev/null && break
+            sleep 0.2
+          done
+          curl -fsS http://127.0.0.1:9100/livez
+          curl -fsS http://127.0.0.1:9100/readyz
+          docker run --rm --network catgw-smoke --entrypoint python catgw:ci \
+            tools/frigate_sim.py --endpoint tcp://gw:5555 -n 200 --expect-class 15
+          curl -fsS http://127.0.0.1:9100/status
+
+      - name: Container logs
+        if: always()
+        run: |
+          docker logs gw 2>&1 | tail -n 100 || true
+          docker logs phone 2>&1 | tail -n 100 || true
+
+      - name: Tag
+        id: meta
+        run: echo "tags=${IMAGE}:sha-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        if: env.PUSH == 'true'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push (main only)
+        id: push
+        if: env.PUSH == 'true'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: gateway
+          platforms: linux/amd64
+          push: true
+          provenance: false
+          tags: ${{ steps.meta.outputs.tags }}
+          cache-from: type=gha,scope=gateway-image
+
+      - name: Summary
+        if: env.PUSH == 'true'
+        env:
+          TAG: ${{ steps.meta.outputs.tags }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          {
+            echo "### Pushed"
+            echo
+            echo "- tag: \`${TAG}\`"
+            echo "- digest: \`${DIGEST}\`"
+            echo "- pin: \`${IMAGE}@${DIGEST}\`"
+          } >> "$GITHUB_STEP_SUMMARY"

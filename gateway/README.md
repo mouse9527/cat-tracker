@@ -87,6 +87,25 @@ python -m catgw --config gateway/examples/gateway.yaml
 Container: `gateway/Dockerfile` (same image runs the supervisor:
 `python -m catgw.supervisor -c /config/supervisor.yaml watch`).
 
+Image: `ghcr.io/mouse9527/cat-tracker-gateway:sha-<short sha>` (public,
+`linux/amd64`), built by `.github/workflows/gateway-image.yml`.
+
+* Every push and pull request that touches `gateway/` or the workflow
+  builds the image and smoke-tests it: `python -m catgw --help`,
+  `python -m catgw.supervisor --help`, `kubectl version --client`
+  (must be v1.36.x), non-root user, and Frigate client → gateway → fake
+  phone, all inside the image.
+* Only a push to `main` publishes (manual runs build and test only), with
+  one tag:
+  `sha-` + the first 7 characters of the commit SHA.  Tags are never
+  moved and there is no `latest`.
+* Deploy by digest: `ghcr.io/mouse9527/cat-tracker-gateway@sha256:<digest>`
+  (the digest is in the run summary).  The package is public, so no pull
+  secret is needed.
+* Base image `python:3.12-slim` is pinned by digest; kubectl is pinned by
+  version and sha256 (build fails on mismatch).  Keep kubectl within one
+  minor version of the cluster.
+
 ## Supervisor
 
 `python -m catgw.supervisor -c supervisor.yaml {deploy,start,stop,restart,status,logs,watch}`
