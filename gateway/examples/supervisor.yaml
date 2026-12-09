@@ -15,6 +15,9 @@ token: ""                      # or env CAT_NPU_TOKEN; passed to the server via 
                                # sent as X-Cat-Npu-Token by the supervisor's health checks
 bundle_dir: ""                 # unpacked Actions bundle (+ model_file) to allow redeploy;
                                # an incomplete bundle only alerts, watch keeps running
+fixed_entry: false             # true: deploy pushes <remote_dir>/ctl.sh and the token file;
+                               # everything else only runs `sh <remote_dir>/ctl.sh <sub>`
+                               # (see `allowlist`); can not be combined with bundle_dir
 watch:
   interval_s: 10
   failures_before_restart: 3

@@ -134,8 +134,53 @@ def test_remote_dir_restricted_to_authorised_dir(tmp_path, remote_dir):
         sv.Phone(cfg(remote_dir=remote_dir), cfg().phones[0])
 
 
+UNSAFE_DIRS = [
+    "/data/local/tmp/cat-npu/a b",   # adb joins its args into a remote shell line:
+    "/data/local/tmp/cat-npu/a;id",  # only plain names may follow the authorised dir
+    "/data/local/tmp/cat-npu/$(id)",
+    "/data/local/tmp/cat-npu/x'y",
+    "/data/local/tmp/cat-npu/v2/*",
+    "/data/local/tmp/cat-npu/a\tb",
+    "/data/local/tmp/cat-npu/a\n",   # a trailing newline is not a plain name either
+    "/data/local/tmp/cat-npu/a\n/",
+    "/data/local/tmp/cat-npu/a\nb",
+]
+
+
+@pytest.mark.parametrize("remote_dir", UNSAFE_DIRS)
+def test_fixed_entry_remote_dir_components_are_plain_names(tmp_path, remote_dir):
+    f = tmp_path / "s.yaml"
+    f.write_text(f"fixed_entry: true\nremote_dir: {json.dumps(remote_dir)}\nphones: []\n")
+    with pytest.raises(ValueError, match="may only use names"):
+        sv.load_config(str(f))
+    with pytest.raises(ValueError):
+        sv.Phone(cfg(remote_dir=remote_dir, fixed_entry=True), cfg().phones[0])
+
+
+@pytest.mark.parametrize("remote_dir", UNSAFE_DIRS)
+def test_default_mode_keeps_accepting_quoted_dirs(tmp_path, remote_dir):
+    """The default mode quotes every remote path itself: existing configs
+    with such a directory still load, and the path stays one quoted word."""
+    f = tmp_path / "s.yaml"
+    f.write_text(f"remote_dir: {json.dumps(remote_dir)}\nphones: []\n")
+    assert sv.load_config(str(f)).remote_dir == remote_dir.rstrip("/")
+    c = cfg(remote_dir=remote_dir)
+    p = sv.Phone(c, c.phones[0])
+    assert shlex.quote(p.path("server.pid")) in p._pid_check_script()
+
+
+@pytest.mark.parametrize("name", ["model.bin\n", "a b", "../x", ""])
+def test_plain_file_names_are_whole_matches(name):
+    with pytest.raises(ValueError):
+        sv.validate(cfg(model_file=name))
+    p = sv.Phone(cfg(), cfg().phones[0])
+    with pytest.raises(ValueError):
+        p.path(name)
+
+
 @pytest.mark.parametrize("remote_dir", ["/data/local/tmp/cat-npu", "/data/local/tmp/cat-npu/",
-                                        "/data/local/tmp/cat-npu/v2"])
+                                        "/data/local/tmp/cat-npu/v2",
+                                        "/data/local/tmp/cat-npu/v2/a_b-1.0"])
 def test_remote_dir_accepted(tmp_path, remote_dir):
     f = tmp_path / "s.yaml"
     f.write_text(f"remote_dir: {remote_dir}\nphones: []\n")
@@ -589,3 +634,477 @@ def test_unsafe_names_rejected(phone):
         p.path("../etc/passwd")
     with pytest.raises(ValueError):
         p.path("a b")
+
+
+# ---------------------------------------------------------------- fixed entry
+DIR = "/data/local/tmp/cat-npu"
+CTL = f"{DIR}/ctl.sh"
+
+
+def fixed_cfg(**kw):
+    c = cfg(fixed_entry=True, **kw)
+    sv.validate(c)
+    return c
+
+
+class FakeCtlPhone:
+    """A phone that runs the control script's sub-commands (state only; the
+    script's real shell behaviour is tested against the host build below)
+    plus the shell commands `deploy` uses.  Every kubectl argv and whether
+    stdin was attached is recorded."""
+
+    def __init__(self, c):
+        self.c = c
+        self.files: dict[str, bytes] = {}
+        self.pid = None
+        self.next_pid = 4242
+        self.stuck = False        # survives SIGKILL
+        self.chmod_ignored = False  # chmod "succeeds" but the mode stays
+        self.modes: dict[str, str] = {}
+        self.argvs: list[tuple[list[str], bool]] = []
+
+    def install(self, script_cfg=None, skip=()):
+        put_all(self, skip=skip)
+        self.files[CTL] = sv.ctl_script(script_cfg or self.c).encode()
+
+    def run(self, cmd, input=None, capture_output=None, timeout=None):
+        self.argvs.append((list(cmd), input is not None))
+        a = cmd[cmd.index("--") + 1:]
+        assert a[:3] == ["adb", "-s", self.c.phones[0].adb_serial]
+        a = a[3:]
+
+        def ok(out=""):
+            return subprocess.CompletedProcess(cmd, 0, out.encode(), b"")
+
+        def err(rc, msg):
+            return subprocess.CompletedProcess(cmd, rc, b"", msg.encode())
+
+        if a[:2] == ["shell", "sh"] and len(a) == 4 and a[2] == CTL:
+            if CTL not in self.files:
+                return err(2, f"sh: {CTL}: No such file or directory")
+            return self.ctl(a[3], ok, err)
+        if a[0] == "exec-in":
+            path = re.search(r"cat > (\S+)", a[1]).group(1)
+            if "rm -f" in a[1]:
+                self.files.pop(path, None)
+                self.modes.pop(path, None)
+            if "set -C" in a[1] and path in self.files:
+                return ok()                       # noclobber: nothing written
+            self.files[path] = input
+            self.modes.setdefault(path, "600" if "umask 077" in a[1] else "644")
+            return ok()
+        if a[0] == "shell" and len(a) == 2:
+            s = a[1]
+            if s.startswith("mkdir -p"):
+                return ok("".join(f"{hashlib.sha256(v).hexdigest()}  {k.rsplit('/', 1)[1]}\n"
+                                  for k, v in self.files.items()))
+            if s.startswith("sha256sum"):
+                p = shlex.split(s)[1]
+                return ok(f"{hashlib.sha256(self.files[p]).hexdigest()}  {p}\n")
+            if s.startswith("chmod") and "stat -c %a" in s:
+                path = shlex.split(s)[2]
+                if not self.chmod_ignored:
+                    self.modes[path] = shlex.split(s)[1]
+                return ok(self.modes.get(path, "644") + "\n")
+            if s.startswith("chmod"):
+                parts = shlex.split(s)
+                self.files[parts[-1]] = self.files.pop(parts[-2])
+                self.modes.pop(parts[-2], None)
+                if not self.chmod_ignored:
+                    self.modes[parts[-1]] = parts[1]
+                return ok()
+        return err(1, "unexpected command")
+
+    def ctl(self, sub, ok, err):
+        script = self.files[CTL].decode()
+        if sub == "check":
+            need = [sv.BINARY, self.c.model_file, *sv.RUNTIME_LIBS]
+            out = "".join(f"missing {n}\n" for n in need if f"{DIR}/{n}" not in self.files)
+            if "NEED_TOKEN=1" in script and f"{DIR}/token" not in self.files:
+                out += "missing token\n"
+            return ok(out + f"ctl-version {sv.ctl_version(script)}\n")
+        if sub == "status":
+            return ok(f"running {self.pid}\n" if self.pid else "stopped\n")
+        if sub == "start":
+            if self.pid:
+                return ok(f"already {self.pid}\n")
+            if f"{DIR}/{sv.BINARY}" not in self.files:
+                return err(11, "ctl-error binary missing or not executable")
+            self.pid, self.next_pid = self.next_pid, self.next_pid + 1
+            return ok(f"{sv.LAUNCH_MARKER} {self.pid}\n")
+        if sub == "stop":
+            if not self.pid:
+                return ok("not-running\n")
+            if self.stuck:
+                return ok(f"still-running {self.pid}\n")
+            pid, self.pid = self.pid, None
+            return ok(f"stopped {pid}\n")
+        if sub == "logs":
+            return ok("server log tail\n")
+        return err(2, "usage")
+
+
+def fixed_watch_pass(monkeypatch, setup, healthy):
+    """One watch pass over one fixed-entry phone; returns (fake phone, alerts)."""
+    c = fixed_cfg()
+    c.watch.failures_before_restart = 1
+    c.watch.min_restart_gap_s = 0
+    fake = FakeCtlPhone(c)
+    setup(fake)
+    p = sv.Phone(c, c.phones[0])
+    monkeypatch.setattr(sv.subprocess, "run", fake.run)
+    monkeypatch.setattr(p, "healthy", lambda timeout_s=2.0: healthy(fake))
+    alerts = []
+
+    class RecordingAlerter:
+        def __init__(self, *a, **kw):
+            pass
+
+        def notify(self, key, title, body, force=False):
+            alerts.append((key, body))
+            return True
+
+        def reset(self, key):
+            pass
+
+    def sleep(s):
+        if s == c.watch.interval_s:
+            raise Done
+    monkeypatch.setattr(sv, "Alerter", RecordingAlerter)
+    monkeypatch.setattr(sv.time, "sleep", sleep)
+    with pytest.raises(Done):
+        sv.watch(c, [p])
+    return fake, alerts
+
+
+def hung(fake):
+    """The running instance (pid 4242) is hung; a new one is healthy."""
+    fake.pid, fake.next_pid = 4242, 4243
+
+
+WATCH_SCENARIOS = {
+    # name: (setup, healthy(fake), expected alert key)
+    "hung-restarted": (lambda f: (f.install(), hung(f)),
+                       lambda f: f.pid is not None and f.pid != 4242, "phone-restart:phone-a"),
+    "stopped-started": (lambda f: f.install(), lambda f: f.pid is not None,
+                        "phone-restart:phone-a"),
+    "files-missing": (lambda f: f.install(skip=("libQnnHtpV75Skel.so",)), lambda f: False,
+                      "phone-files:phone-a"),
+    "ctl-outdated": (lambda f: f.install(script_cfg=fixed_cfg(port=1)), lambda f: False,
+                     "phone-files:phone-a"),
+    "ctl-not-deployed": (lambda f: put_all(f), lambda f: False, "phone-unreachable:phone-a"),
+    "never-healthy": (lambda f: f.install(), lambda f: False, "phone-unreachable:phone-a"),
+    "survives-kill": (lambda f: (f.install(), hung(f), setattr(f, "stuck", True)),
+                      lambda f: False, "phone-unreachable:phone-a"),
+}
+
+
+@pytest.mark.parametrize("name", WATCH_SCENARIOS)
+def test_fixed_entry_watch_scenarios(monkeypatch, name):
+    setup, healthy, alert = WATCH_SCENARIOS[name]
+    fake, alerts = fixed_watch_pass(monkeypatch, setup, healthy)
+    assert [k for k, _ in alerts] == [alert]
+
+
+def test_fixed_entry_watch_only_runs_allowlisted_commands(monkeypatch):
+    """Every exec `watch` issues in any scenario - recovery, missing files,
+    outdated or missing control script, failed start, unkillable process -
+    is verbatim one of exec_allowlist()'s commands, with stdin off; and the
+    scenarios together use the whole list, so it is not wider than needed."""
+    c = fixed_cfg()
+    allowed = {tuple(cmd) for cmd in sv.exec_allowlist(c)[0]["commands"]}
+    assert allowed == {("adb", "-s", "phone-a.example:7001", "shell", "sh", CTL, sub)
+                       for sub in ("check", "status", "start", "stop", "logs")}
+    prefix = ["kubectl", "-n", "phones", "exec", "deploy/adb-phone-a", "--"]
+    seen = set()
+    for setup, healthy, _ in WATCH_SCENARIOS.values():
+        fake, _ = fixed_watch_pass(monkeypatch, setup, healthy)
+        assert fake.argvs
+        for argv, has_stdin in fake.argvs:
+            assert argv[:len(prefix)] == prefix and "-i" not in argv and not has_stdin
+            assert tuple(argv[len(prefix):]) in allowed, argv
+            seen.add(tuple(argv[len(prefix):]))
+    assert seen == allowed
+
+
+def test_fixed_entry_cli_commands_stay_in_allowlist(monkeypatch, tmp_path):
+    """start / stop / restart / status / logs from the CLI use the same list."""
+    f = tmp_path / "s.yaml"
+    f.write_text("fixed_entry: true\nphones:\n  - name: phone-a\n    namespace: phones\n"
+                 "    target: deploy/adb-phone-a\n    adb_serial: phone-a.example:7001\n"
+                 "    url: http://127.0.0.1:1\n")
+    c = sv.load_config(str(f))
+    fake = FakeCtlPhone(c)
+    fake.install()
+    monkeypatch.setattr(sv.subprocess, "run", fake.run)
+    monkeypatch.setattr(sv.Phone, "healthy", lambda self, timeout_s=2.0: {"ok": True})
+    monkeypatch.setattr(sv.time, "sleep", lambda s: None)
+    for cmd in ("status", "start", "restart", "logs", "stop", "stop"):
+        assert sv.main(["-c", str(f), cmd]) == 0
+    allowed = {tuple(x) for x in sv.exec_allowlist(c)[0]["commands"]}
+    assert all(tuple(a[a.index("--") + 1:]) in allowed and not s for a, s in fake.argvs)
+    assert fake.pid is None
+
+
+def test_allowlist_cli_prints_commands(tmp_path, capsys):
+    f = tmp_path / "s.yaml"
+    f.write_text("fixed_entry: true\nphones:\n  - name: phone-a\n    namespace: phones\n"
+                 "    target: deploy/adb-phone-a\n    adb_serial: phone-a.example:7001\n"
+                 "    url: http://127.0.0.1:1\n")
+    assert sv.main(["-c", str(f), "allowlist"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out == [{"phone": "phone-a", "namespace": "phones", "target": "deploy/adb-phone-a",
+                    "commands": [["adb", "-s", "phone-a.example:7001", "shell", "sh", CTL, s]
+                                 for s in ("check", "status", "start", "stop", "logs")]}]
+    f.write_text("phones: []\n")
+    assert sv.main(["-c", str(f), "allowlist"]) == 2
+
+
+def test_fixed_entry_deploy_pushes_script_and_token_file(monkeypatch, tmp_path, caplog):
+    """deploy pushes the generated script and the token (mode 600, created
+    under umask 077); the token is in no argv and no log line; nothing is
+    pushed twice; a config change re-pushes only the script, and until then
+    `check` reports the phone's script as outdated."""
+    secret = "s3cret-token-123"
+    c = fixed_cfg(token=secret)
+    fake = FakeCtlPhone(c)
+    p = sv.Phone(c, c.phones[0])
+    monkeypatch.setattr(sv.subprocess, "run", fake.run)
+    caplog.set_level(logging.DEBUG, logger="catgw.supervisor")
+    make_bundle(tmp_path / "b")
+    files = sv.bundle_files(c, str(tmp_path / "b"), str(tmp_path / "b" / "model.bin"))
+    pushed = p.deploy(files)
+    assert "ctl.sh" in pushed and "token" in pushed
+    assert fake.files[CTL] == sv.ctl_script(c).encode()
+    assert fake.files[f"{DIR}/token"] == secret.encode()
+    assert fake.modes[f"{DIR}/token"] == "600" and fake.modes[CTL] == "644"
+    token_push = [a for a, s in fake.argvs if s and f"{DIR}/.token.tmp" in a[-1]]
+    assert token_push and token_push[0][-1] == (f"umask 077 && rm -f {DIR}/.token.tmp && "
+                                                f"set -C && cat > {DIR}/.token.tmp")
+    assert all(secret not in " ".join(a) for a, _ in fake.argvs)
+    assert secret not in caplog.text
+    assert secret not in sv.ctl_script(c)                  # only NEED_TOKEN=1
+    assert "NEED_TOKEN=1" in sv.ctl_script(c) and "NEED_TOKEN=0" in sv.ctl_script(fixed_cfg())
+    assert p.missing_files() == []
+    assert p.deploy(files) == []
+    c2 = fixed_cfg(token=secret, port=9999)
+    p2 = sv.Phone(c2, c2.phones[0])
+    assert p2.missing_files() == ["ctl.sh (outdated: generated from another config, run deploy)"]
+    assert p2.deploy(files) == ["ctl.sh"]
+    assert p2.missing_files() == []
+
+
+def test_fixed_entry_bundle_may_not_carry_generated_files(monkeypatch, tmp_path):
+    c = fixed_cfg()
+    fake = FakeCtlPhone(c)
+    monkeypatch.setattr(sv.subprocess, "run", fake.run)
+    make_bundle(tmp_path)
+    (tmp_path / "ctl.sh").write_text("echo hi\n")
+    with pytest.raises(sv.BundleError, match="ctl.sh"):
+        sv.Phone(c, c.phones[0]).deploy(sv.bundle_files(c, str(tmp_path), None))
+    assert fake.argvs == []
+
+
+def test_fixed_entry_config_checks(tmp_path):
+    with pytest.raises(ValueError, match="bundle_dir"):
+        sv.validate(cfg(fixed_entry=True, bundle_dir="/bundle"))
+    with pytest.raises(ValueError, match="fixed_entry"):
+        sv.validate(cfg(fixed_entry="yes"))
+    f = tmp_path / "s.yaml"
+    f.write_text("fixed_entry: true\nphones: []\n")
+    assert sv.load_config(str(f)).fixed_entry is True
+
+
+def test_fixed_entry_rejects_unknown_answers(monkeypatch):
+    """Without shell_v2 the exit code is lost: an answer that is not one of
+    the script's own is an error, never "stopped" or "nothing missing"."""
+    c = fixed_cfg()
+    p = sv.Phone(c, c.phones[0])
+    monkeypatch.setattr(sv.subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(
+        cmd, 0, b"sh: can't open ctl.sh\n", b""))
+    for call in (p.process_info, p.missing_files, p.start):
+        with pytest.raises(sv.AdbError, match="no valid answer"):
+            call()
+    with pytest.raises(ValueError):
+        p.ctl("rm -rf /")
+
+
+# The control script itself, run by a real shell against the host build of
+# the service (--fake engine) in a temporary directory.
+def _free_port():
+    import socket
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+@pytest.fixture
+def host_ctl(tmp_path):
+    import shutil
+    binary = os.environ.get("CAT_NPU_SERVER_BIN")
+    if not binary or not os.path.isdir("/proc/self") or not shutil.which("setsid"):
+        pytest.skip("needs CAT_NPU_SERVER_BIN, /proc and setsid (CI)")
+    d = tmp_path.resolve() / "cat-npu"
+    d.mkdir()
+    shutil.copy2(binary, d / sv.BINARY)
+    for n in ["model.bin", *sv.RUNTIME_LIBS]:
+        (d / n).write_bytes(b"x")
+    port = _free_port()
+    c = cfg(fixed_entry=True, port=port, token="tok-123", server_args=["--host", "127.0.0.1"])
+    (d / "ctl.sh").write_text(sv.ctl_script(c, remote_dir=str(d), extra_args=("--fake",)))
+    (d / "token").write_text("tok-123")
+    os.chmod(d / "token", 0o600)
+
+    def ctl(*args):
+        r = subprocess.run(["sh", str(d / "ctl.sh"), *args], capture_output=True, text=True,
+                           timeout=30, stdin=subprocess.DEVNULL)
+        return r.returncode, r.stdout, r.stderr
+
+    yield d, port, ctl
+    # Only ever kill the service this fixture started: some tests put a
+    # foreign pid (pytest's own) into the pidfile.
+    try:
+        pid = int((d / "server.pid").read_text().strip())
+        if not _not_ours(pid, d):
+            os.kill(pid, 9)
+    except (OSError, ValueError):
+        pass
+
+
+def _health(port, token):
+    import urllib3
+    http = urllib3.PoolManager(retries=False)
+    try:
+        return http.request("GET", f"http://127.0.0.1:{port}/healthz",
+                            headers={"X-Cat-Npu-Token": token} if token else {},
+                            timeout=1).status
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _wait(cond, timeout_s=15):
+    import time as _t
+    end = _t.monotonic() + timeout_s
+    while _t.monotonic() < end:
+        if cond():
+            return True
+        _t.sleep(0.05)
+    return False
+
+
+def test_ctl_script_on_host(host_ctl):
+    d, port, ctl = host_ctl
+    assert ctl("check")[:2] == (0, f"ctl-version {sv.ctl_version((d / 'ctl.sh').read_text())}\n")
+    assert ctl("status")[:2] == (0, "stopped\n")
+    assert ctl("stop")[:2] == (0, "not-running\n")
+
+    rc, out, _ = ctl("start")
+    assert rc == 0 and out.startswith(sv.LAUNCH_MARKER)
+    assert _wait(lambda: _health(port, "tok-123") == 200)
+    assert _health(port, None) == 401                     # the token reached the server
+    pid = int((d / "server.pid").read_text())
+    assert ctl("status")[:2] == (0, f"running {pid}\n")
+    assert b"tok-123" not in open(f"/proc/{pid}/cmdline", "rb").read()
+    assert ctl("start")[:2] == (0, f"already {pid}\n")    # no second instance
+    assert ctl("logs")[0] == 0
+
+    # deploy replaces the binary under the running instance
+    tmp = d / ".new"
+    tmp.write_bytes((d / sv.BINARY).read_bytes())
+    os.chmod(tmp, 0o755)
+    os.replace(tmp, d / sv.BINARY)
+    assert ctl("status")[:2] == (0, f"outdated {pid}\n")
+    assert ctl("stop")[:2] == (0, f"stopped {pid}\n")
+    assert _wait(lambda: _not_ours(pid, d))
+    assert _health(port, "tok-123") is None
+    assert ctl("status")[:2] == (0, "stopped\n")
+
+
+def _not_ours(pid, d):
+    try:
+        return not os.readlink(f"/proc/{pid}/exe").startswith(str(d))
+    except OSError:
+        return True
+
+
+@pytest.mark.parametrize("content", ["{pytest}", "1; touch /tmp/x", "", "abc"])
+def test_ctl_script_never_signals_a_foreign_pid(host_ctl, content):
+    """The pid in the pidfile is only trusted if it is a number and its
+    /proc/<pid>/exe is our binary: here it is pytest itself, or garbage."""
+    d, _, ctl = host_ctl
+    (d / "server.pid").write_text(content.format(pytest=os.getpid()))
+    assert ctl("status")[:2] == (0, "stopped\n")
+    assert ctl("stop")[:2] == (0, "not-running\n")
+    os.kill(os.getpid(), 0)                                # still alive
+
+
+def test_ctl_script_start_needs_token_and_files(host_ctl):
+    d, _, ctl = host_ctl
+    (d / "token").unlink()
+    (d / "libQnnHtpV75Skel.so").unlink()
+    rc, out, _ = ctl("check")
+    assert rc == 0 and "missing libQnnHtpV75Skel.so\nmissing token\n" in out
+    rc, out, err = ctl("start")
+    assert rc == 12 and sv.LAUNCH_MARKER not in out and "token" in err
+    assert ctl("status")[1] == "stopped\n"
+
+
+@pytest.mark.parametrize("args", [[], ["bogus"], ["start", "extra"], ["status; id"]])
+def test_ctl_script_rejects_other_arguments(host_ctl, args):
+    d, _, ctl = host_ctl
+    rc, out, err = ctl(*args)
+    assert rc == 2 and out == "" and "usage" in err
+    assert not (d / "server.pid").exists()
+
+
+def test_fixed_entry_token_mode_corrected_and_verified(monkeypatch, tmp_path):
+    """A token already on the phone with the same content but mode 644 is not
+    skipped as "up to date": its mode is set to 600 and read back; a mode
+    that does not stick is an error.  A leftover world-readable temp file is
+    replaced, never reused."""
+    secret = "s3cret-token-123"
+    c = fixed_cfg(token=secret)
+    fake = FakeCtlPhone(c)
+    fake.files[f"{DIR}/.token.tmp"] = b"stale"
+    fake.modes[f"{DIR}/.token.tmp"] = "644"
+    p = sv.Phone(c, c.phones[0])
+    monkeypatch.setattr(sv.subprocess, "run", fake.run)
+    make_bundle(tmp_path)
+    files = sv.bundle_files(c, str(tmp_path), str(tmp_path / "model.bin"))
+    assert "token" in p.deploy(files)
+    assert fake.modes[f"{DIR}/token"] == "600"
+    fake.modes[f"{DIR}/token"] = "644"                     # same content, wrong mode
+    assert p.deploy(files) == []
+    assert fake.modes[f"{DIR}/token"] == "600"
+    fake.modes[f"{DIR}/token"] = "644"
+    fake.chmod_ignored = True
+    with pytest.raises(sv.AdbError, match="mode"):
+        p.deploy(files)
+
+
+def test_token_write_command_never_reuses_a_readable_file(monkeypatch, tmp_path):
+    """The command deploy sends to write the token, run by a real shell:
+    a leftover 0644 temp file is replaced by a new file that is 0600
+    before anything else touches it."""
+    import shutil
+    if not shutil.which("sh") or os.name != "posix":
+        pytest.skip("needs a POSIX shell")
+    c = fixed_cfg(token="tok-123")
+    fake = FakeCtlPhone(c)
+    monkeypatch.setattr(sv.subprocess, "run", fake.run)
+    make_bundle(tmp_path / "b")
+    sv.Phone(c, c.phones[0]).deploy(
+        sv.bundle_files(c, str(tmp_path / "b"), str(tmp_path / "b" / "model.bin")))
+    monkeypatch.undo()                     # the fake adb only for deploy, not for `sh` below
+    assert subprocess.run != fake.run
+    cmd = [a[-1] for a, s in fake.argvs if s and ".token.tmp" in a[-1]][0]
+    d = tmp_path / "phone"
+    d.mkdir()
+    tmp = d / ".token.tmp"
+    tmp.write_text("stale")
+    os.chmod(tmp, 0o644)
+    r = subprocess.run(["sh", "-c", cmd.replace(DIR, str(d))], input=b"tok-123",
+                       capture_output=True, timeout=10)
+    assert r.returncode == 0, r.stderr
+    assert tmp.read_bytes() == b"tok-123"
+    assert oct(os.stat(tmp).st_mode & 0o777) == "0o600"
