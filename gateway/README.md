@@ -134,6 +134,42 @@ kubectl/adb argv, log line or error message, and a failed launch is an
 error at once.  Config errors name the field, never its value; unknown
 keys (supervisor and gateway config) are counted, never printed.
 
+### Fixed entry (`fixed_entry: true`)
+
+For running `watch` with an exec permission that an admission policy can
+pin down command by command:
+
+* `deploy` (run by an operator, as before) additionally pushes
+  `<remote_dir>/ctl.sh`, generated from the config (directory, port, model,
+  `server_args`, whether a token is required), and, with a token,
+  `<remote_dir>/token` (created under `umask 077`, mode 600).  The token is
+  in no argv, script or log line; `ctl.sh start` reads it into the
+  service's environment.
+* Every other command – everything `watch` does, and `start`, `stop`,
+  `restart`, `status`, `logs` – is one of five fixed execs, without stdin
+  or tty and without any variable argument (no pid):
+
+  ```
+  adb -s <serial> shell sh <remote_dir>/ctl.sh check    # missing files + script version
+  adb -s <serial> shell sh <remote_dir>/ctl.sh status   # running <pid> | outdated <pid> | stopped
+  adb -s <serial> shell sh <remote_dir>/ctl.sh start    # cat-npu-launched <pid> | already <pid>
+  adb -s <serial> shell sh <remote_dir>/ctl.sh stop     # stopped <pid> | not-running
+  adb -s <serial> shell sh <remote_dir>/ctl.sh logs     # tail of server.log / nohup.out
+  ```
+
+  `python -m catgw.supervisor -c supervisor.yaml allowlist` prints them per
+  phone (namespace, target, exec `command` lists) as JSON.
+* `ctl.sh` keeps the same rules as before: the pid comes from the pidfile,
+  must be numeric and `/proc/<pid>/exe` must be our binary (or
+  `<binary> (deleted)` after an upgrade) before every signal; `setsid nohup`
+  and `trap '' HUP`.  Any other argument is rejected (exit 2).
+* Every answer is checked by its output (the exit code is lost without
+  shell_v2), so `adb features` is not needed.  `check` prints the script's
+  version; when the supervisor's config no longer matches the script on the
+  phone, `watch` alerts "files missing … run deploy" instead of acting.
+* `watch` never pushes files in this mode, so `bundle_dir` is rejected:
+  missing files only raise an alert.
+
 ## Tests (CI)
 
 `python -m pytest` in `gateway/` (runs in `.github/workflows/detector.yml`):
