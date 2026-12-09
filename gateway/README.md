@@ -95,7 +95,8 @@ Image: `ghcr.io/mouse9527/cat-tracker-gateway:sha-<short sha>` (public,
   `python -m catgw.supervisor --help`, `kubectl version --client`
   (must be v1.36.x), non-root user, and Frigate client → gateway → fake
   phone, all inside the image.
-* Only `main` (push, or a manual run on `main`) pushes, with one tag:
+* Only a push to `main` publishes (manual runs build and test only), with
+  one tag:
   `sha-` + the first 7 characters of the commit SHA.  Tags are never
   moved and there is no `latest`.
 * Deploy by digest: `ghcr.io/mouse9527/cat-tracker-gateway@sha256:<digest>`

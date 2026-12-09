@@ -2,8 +2,8 @@ name: gateway image
 
 # Builds gateway/Dockerfile (the same image runs the gateway and the
 # supervisor) for linux/amd64 and smoke-tests it on every push / PR that
-# touches gateway/ or this file.
-# Only main pushes to GHCR: ghcr.io/mouse9527/cat-tracker-gateway:sha-<short sha>
+# touches gateway/ or this file (and on manual runs).
+# Only a push to main publishes to GHCR: ghcr.io/mouse9527/cat-tracker-gateway:sha-<short sha>
 # (immutable; no latest).  Third-party actions are pinned to commit SHAs.
 
 on:
@@ -26,7 +26,9 @@ concurrency:
 
 env:
   IMAGE: ghcr.io/mouse9527/cat-tracker-gateway
-  PUSH: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
+  # Publish only from a push to main.  Manual runs build and smoke-test only,
+  # so an existing sha-<short sha> tag is never rebuilt and overwritten.
+  PUSH: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
 
 jobs:
   image:
