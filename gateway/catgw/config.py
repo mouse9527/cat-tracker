@@ -24,7 +24,7 @@ class CpuFallbackConfig:
     model_path: str = ""
     threads: int = 4
     # Only try the CPU when at least this much of the budget is left
-    # (fp32 4 threads measured ~88 ms on an ARM64 SBC in task).
+    # (fp32 with 4 threads measured ~88 ms on an ARM64 SBC).
     min_budget_ms: int = 100
 
 

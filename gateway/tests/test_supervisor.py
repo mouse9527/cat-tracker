@@ -15,7 +15,8 @@ EXE = "/data/local/tmp/cat-npu/cat-npu-server"
 
 
 def cfg(**kw):
-    base = dict(phones=[sv.PhoneConfig(name="phone-a", target="deploy/adb-phone-a",
+    base = dict(phones=[sv.PhoneConfig(name="phone-a", namespace="phones",
+                                       target="deploy/adb-phone-a",
                                        adb_serial="phone-a.example:7001",
                                        url="http://127.0.0.1:1")],
                 model_file="model.bin")
@@ -147,7 +148,7 @@ def test_token_not_allowed_in_server_args():
 
 
 @pytest.mark.parametrize("args", [
-    ["--pidfile", "/data/local/tmp/server.pid"],   # review R2 #1: outside the authorised dir
+    ["--pidfile", "/data/local/tmp/server.pid"],   # outside the authorised dir
     ["--log", "/sdcard/server.log"],
     ["--model", "/data/local/tmp/other.bin"],
     ["--backend-lib", "/data/local/tmp/libQnnHtp.so"],
@@ -172,6 +173,45 @@ def test_allowed_server_args_and_example_config():
     here = os.path.dirname(os.path.abspath(__file__))
     c = sv.load_config(os.path.join(here, "..", "examples", "supervisor.yaml"))
     assert c.remote_dir == sv.AUTHORIZED_DIR and c.server_args
+    assert [p.name for p in c.phones] == ["phone-a", "phone-b"]
+
+
+def test_phone_values_come_from_config(tmp_path, monkeypatch):
+    """Namespace, pod target, adb serial and URL are read from the config
+    file and used as given - nothing deployment-specific is built in."""
+    f = tmp_path / "s.yaml"
+    f.write_text("phones:\n"
+                 "  - name: p1\n"
+                 "    namespace: ns-x\n"
+                 "    target: deploy/pod-x\n"
+                 "    adb_serial: host-x.test:7001\n"
+                 "    url: http://host-x.test:8080\n")
+    c = sv.load_config(str(f))
+    pc = c.phones[0]
+    assert (pc.namespace, pc.target, pc.adb_serial, pc.url) == \
+        ("ns-x", "deploy/pod-x", "host-x.test:7001", "http://host-x.test:8080")
+    p = sv.Phone(c, pc)
+    seen = []
+
+    def run(cmd, **kw):
+        seen.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, stdout=b"", stderr=b"")
+
+    monkeypatch.setattr(sv.subprocess, "run", run)
+    p._adb("features")
+    assert seen[0][:7] == ["kubectl", "-n", "ns-x", "exec", "-i", "deploy/pod-x", "--"]
+    assert seen[0][7:10] == ["adb", "-s", "host-x.test:7001"]
+
+
+@pytest.mark.parametrize("missing", sv.PHONE_FIELDS)
+def test_phone_fields_required(tmp_path, missing):
+    fields = {"name": "p1", "namespace": "ns", "target": "deploy/x",
+              "adb_serial": "h.test:7001", "url": "http://h.test:8080"}
+    del fields[missing]
+    f = tmp_path / "s.yaml"
+    f.write_text("phones:\n  - " + "\n    ".join(f"{k}: {v}" for k, v in fields.items()) + "\n")
+    with pytest.raises(ValueError, match=rf"phones\[0\]\.{missing} is required"):
+        sv.load_config(str(f))
 
 
 def test_deploy_pushes_only_changed_files(phone, tmp_path):
@@ -195,7 +235,7 @@ def test_deploy_pushes_only_changed_files(phone, tmp_path):
 
 
 def test_files_present_requires_v75_runtime(phone):
-    """Review R4 #3: a phone missing only the v75 skel is not complete."""
+    """A phone missing only the v75 skel is not complete."""
     p, remote = phone
     put_all(remote, skip=("libQnnHtpV75Skel.so",))
     assert p.missing_files() == ["libQnnHtpV75Skel.so"]
@@ -239,7 +279,7 @@ def test_start_is_detached_and_stop_verifies_exe(phone):
 
 
 def test_start_refuses_without_shell_v2(phone):
-    """Review R3 #1: without the shell protocol the remote exit code is lost,
+    """Without the shell protocol the remote exit code is lost,
     so the supervisor does not launch at all."""
     p, remote = phone
     remote.features = "cmd\nstat_v2\n"
@@ -250,7 +290,7 @@ def test_start_refuses_without_shell_v2(phone):
 
 
 def test_start_fails_fast_when_launch_is_not_confirmed(phone):
-    """Review R3 #1: a launch whose script output never came back (what
+    """A launch whose script output never came back (what
     `adb exec-in` did on the phones) is an error right away, not a silent
     wait for health checks."""
     p, remote = phone
@@ -260,7 +300,7 @@ def test_start_fails_fast_when_launch_is_not_confirmed(phone):
 
 
 def test_auto_recovery_restarts_via_verified_launch(phone, monkeypatch):
-    """Review R3 #1: the watch loop's restart goes through the same launch."""
+    """The watch loop's restart goes through the same launch."""
     p, remote = phone
     put_all(remote)
     p.cfg.watch.failures_before_restart = 1
@@ -289,7 +329,8 @@ def two_phones(monkeypatch, bundle_dir=""):
     """phone-a and phone-b, each on its own fake phone, both failing health
     once; returns (phones, remotes, alerts)."""
     c = cfg(bundle_dir=bundle_dir, phones=[
-        sv.PhoneConfig(name=n, target=f"deploy/adb-{n}", adb_serial=f"{n}.example:7001",
+        sv.PhoneConfig(name=n, namespace="phones", target=f"deploy/adb-{n}",
+                       adb_serial=f"{n}.example:7001",
                        url="http://127.0.0.1:1") for n in ("phone-a", "phone-b")])
     c.watch.failures_before_restart = 1
     c.watch.min_restart_gap_s = 0
@@ -324,12 +365,12 @@ def two_phones(monkeypatch, bundle_dir=""):
 
 
 @pytest.mark.parametrize("skip,model,what", [
-    ((), None, "model"),                       # task model not in bundle_dir yet
+    ((), None, "model"),                       # model not in bundle_dir yet
     ((sv.BINARY,), b"m", sv.BINARY),
 ])
 def test_watch_survives_incomplete_bundle_and_keeps_other_phone(monkeypatch, tmp_path,
                                                                  skip, model, what):
-    """Review R4 #2: phone-a needs files but the bundle can not provide them:
+    """Phone-a needs files but the bundle can not provide them:
     alert for phone-a, and phone-b is still restarted in the same pass."""
     make_bundle(tmp_path, skip=skip, model=model)
     c, phones, remotes, alerts = two_phones(monkeypatch, str(tmp_path))
@@ -343,7 +384,7 @@ def test_watch_survives_incomplete_bundle_and_keeps_other_phone(monkeypatch, tmp
 
 
 def test_watch_redeploys_missing_skel_then_starts(monkeypatch, tmp_path):
-    """Review R4 #3: only the skel is missing on the phone -> it is pushed
+    """Only the skel is missing on the phone -> it is pushed
     from the bundle (no model needed in bundle_dir) and the service started."""
     make_bundle(tmp_path, model=None)
     c, phones, remotes, alerts = two_phones(monkeypatch, str(tmp_path))
@@ -372,7 +413,7 @@ def test_watch_unexpected_error_on_one_phone_does_not_stop_watch(monkeypatch):
 
 
 def test_upgrade_while_running_then_restart(phone, tmp_path):
-    """Review R1 #1: deploy replaces the binary under a running instance; the
+    """Deploy replaces the binary under a running instance; the
     old instance must still be found, reported as outdated and stopped by
     restart, so the new one can bind the port."""
     p, remote = phone
@@ -391,7 +432,7 @@ def test_upgrade_while_running_then_restart(phone, tmp_path):
 
 
 def test_token_used_for_launch_and_health(monkeypatch):
-    """Review R1 #3: with a token the service is launched with it (via env,
+    """With a token the service is launched with it (via env,
     not argv) and the supervisor's own health checks send it."""
     remote = FakeRemote()
     c = cfg(token="s3cret")
@@ -417,7 +458,7 @@ def test_token_used_for_launch_and_health(monkeypatch):
 
 
 def test_token_never_in_argv_logs_or_errors(monkeypatch, caplog):
-    """Review R2 #2: the token reaches the phone only through stdin; the
+    """The token reaches the phone only through stdin; the
     kubectl/adb argv, the supervisor's log lines and its exceptions never
     contain it - also when a command fails or times out."""
     secret = "s3cret-token-123"
@@ -467,7 +508,7 @@ def test_token_never_in_argv_logs_or_errors(monkeypatch, caplog):
     "token: 'SECRET-123\nphones: []\n",                       # broken YAML
 ])
 def test_config_errors_never_echo_values(tmp_path, capsys, yaml_text):
-    """Review R3 #2: config errors describe the format, never the values."""
+    """Config errors describe the format, never the values."""
     f = tmp_path / "s.yaml"
     f.write_text(yaml_text)
     with pytest.raises(ValueError) as exc:

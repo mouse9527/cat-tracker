@@ -1,4 +1,4 @@
-// Deterministic stand-in for the NPU, used by CI.  It mimics the task model's
+// Deterministic stand-in for the NPU, used by CI.  It mimics the split-export model's
 // quantized two-output layout (boxes [1,4,8400] u8, scores [1,80,8400] u8) and
 // always "sees" one cat (class 15, 0.9) and one person (class 0, 0.6), plus a
 // 0.2 dog that must be dropped by the score threshold.

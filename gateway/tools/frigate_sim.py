@@ -16,7 +16,7 @@ acceptance pass a frame known to contain a cat with --image: with
 --expect-class 15 every reply that is empty or lacks the cat counts as a
 failure, which separates "the healthy phone took over" from "the gateway
 answered with empty detections".  Frames are read locally and only sent to
-the given endpoint (home camera frames must not leave the home network).
+the given endpoint (camera frames must not leave the local network).
 
   python tools/frigate_sim.py --endpoint tcp://127.0.0.1:5555 -n 1000
   python tools/frigate_sim.py --endpoint tcp://gw:5555 -n 1000 --image cat.jpg --expect-class 15

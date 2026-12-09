@@ -39,7 +39,7 @@ def test_float_nchw_input_is_accepted(start_gateway, fake_phone):
 
 
 def test_known_frame_separates_cat_from_empty_replies(start_gateway, fake_phone, tmp_path):
-    """Review R1 #5: with --image of a known cat frame and --expect-class, an
+    """With --image of a known cat frame and --expect-class, an
     empty reply (gateway budget / fallback) fails the run, while random
     pixels - which a real model sees nothing in - can not prove anything."""
     import hashlib

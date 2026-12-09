@@ -1,4 +1,4 @@
-"""Frigate silence alert (review R1 #4): the clock starts when the gateway is
+"""Frigate silence alert: the clock starts when the gateway is
 ready, so a Frigate that never sends a detection request alerts too."""
 from catgw import config as config_mod
 from catgw.server import Gateway
@@ -25,7 +25,7 @@ def test_silent_before_first_request_alerts():
     gw.check_frigate_silence(now=1060.0)
     assert keys(gw) == ["frigate-silent"]
     assert "since the gateway started" in gw.alerter.sent[-1][2]
-    assert "restart Frigate" in gw.alerter.sent[-1][2]     # review R4 #1: says how to recover
+    assert "restart Frigate" in gw.alerter.sent[-1][2]     # says how to recover
     gw.check_frigate_silence(now=1065.0)          # alert once, not every tick
     assert keys(gw) == ["frigate-silent"]
     gw.last_frigate_request = 1070.0

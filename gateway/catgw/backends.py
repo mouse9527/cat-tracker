@@ -71,7 +71,7 @@ class PhoneBackend:
 class CpuBackend:
     """ONNX Runtime CPU fallback.
 
-    maintainer decision 2026-12-08: CPU fallback has lower priority.  The interface
+    The CPU fallback has lower priority than the phones.  The interface
     is wired into the pool; enabling it needs an ONNX export of the same model
     (cpu_fallback.model_path) and a CPU benchmark that has not been done yet.
     """

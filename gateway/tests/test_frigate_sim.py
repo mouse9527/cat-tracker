@@ -1,4 +1,4 @@
-"""frigate_sim --image: known frames for on-device acceptance (review R1 #5)."""
+"""frigate_sim --image: known frames for on-device acceptance."""
 import numpy as np
 import pytest
 from frigate_sim import letterbox, load_image, make_tensor

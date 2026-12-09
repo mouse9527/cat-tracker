@@ -8,18 +8,18 @@ budget_ms: 180                 # < Frigate request_timeout_ms (200)
 workers: 8
 
 backends:
-  - name: phone-a               # idle phone: preferred
+  - name: phone-a              # idle phone: preferred
     url: http://phone-a.example:8080
     weight: 1.0
     timeout_ms: 80
     max_inflight: 2
-  - name: phone-b                # shared with another adb client: lower weight
+  - name: phone-b              # shared with other workloads: lower weight
     url: http://phone-b.example:8080
     weight: 0.4
     timeout_ms: 80
     max_inflight: 2
 
-cpu_fallback:                  # lower priority (maintainer 2026-12-08); interface only for now
+cpu_fallback:                  # lower priority than the phones; interface only for now
   enabled: false
   model_path: /models/yolov8n.onnx
   threads: 4
